@@ -44,6 +44,7 @@ duckdb = "1.10505"
 # Event database. Keep in step with rust-toolchain.toml and the flake
 # (`sqlite` in the dev shell) when bumping.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+sole-writer = { git = "https://github.com/tee8z/sole-writer", rev = "28e44a6306587add5b2349a773c636c0ba1ba56b" }
 
 # DLC / Crypto
 dlctix = "0.2.2"

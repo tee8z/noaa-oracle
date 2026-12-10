@@ -3341,6 +3341,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.0",
  "slog",
+ "sole-writer",
  "sqlx",
  "tempfile",
  "thiserror 2.0.20",
@@ -5021,6 +5022,32 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sole-writer"
+version = "0.2.3"
+source = "git+https://github.com/tee8z/sole-writer?rev=28e44a6306587add5b2349a773c636c0ba1ba56b#28e44a6306587add5b2349a773c636c0ba1ba56b"
+dependencies = [
+ "anyhow",
+ "futures",
+ "sole-writer-macros",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "sole-writer-macros"
+version = "0.2.3"
+source = "git+https://github.com/tee8z/sole-writer?rev=28e44a6306587add5b2349a773c636c0ba1ba56b#28e44a6306587add5b2349a773c636c0ba1ba56b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

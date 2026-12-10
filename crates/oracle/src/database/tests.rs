@@ -1,9 +1,14 @@
 use super::*;
-use crate::{events::EventStatus, signing::SigningKey};
+use crate::{
+    events::{EXPIRY_AFTER_SIGNING, EventStatus, ValueOptions},
+    scoring::Pick,
+    signing::SigningKey,
+};
 use futures::poll;
-use std::future::Future;
+use std::{future::Future, sync::atomic::Ordering};
 use time::Duration as TimeDuration;
-use tokio::task::JoinHandle;
+use tokio::{sync::oneshot, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -86,7 +91,7 @@ fn entry(event_id: Uuid, station: &str) -> Entry {
 
 async fn event_count(database: &Database) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM events")
-        .fetch_one(&database.readers)
+        .fetch_one(database.db.readers())
         .await
         .unwrap()
 }
@@ -101,17 +106,17 @@ async fn hold_write(
     let database = database.clone();
     let caller = tokio::spawn(async move {
         database
-            .write(move |connection| {
+            .db
+            .write(move |connection, _| {
                 Box::pin(async move {
-                    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
                     sqlx::query("INSERT INTO oracle_metadata (pubkey, name) VALUES (?, ?)")
                         .bind(vec![1u8; 32])
                         .bind("held")
-                        .execute(&mut *transaction)
+                        .execute(&mut *connection)
                         .await?;
                     let _ = started.send(());
                     let _ = released.await;
-                    transaction.commit().await
+                    Ok(())
                 })
             })
             .await
@@ -133,7 +138,7 @@ async fn zero_capacity_is_rejected_before_creating_a_database() {
 
 #[tokio::test]
 async fn writes_reply_only_after_commit_and_clones_share_the_writer() {
-    let (_directory, database, writer) = open(128).await;
+    let (_directory, database, writer) = open(1).await;
     let (shutdown, task) = start(writer);
     let (release, holder) = hold_write(&database).await;
     let event = create_event_data(2);
@@ -143,9 +148,11 @@ async fn writes_reply_only_after_commit_and_clones_share_the_writer() {
     let mut pending = Box::pin(async move { clone.add_event(&inserted).await });
     assert!(poll!(pending.as_mut()).is_pending());
     assert_eq!(event_count(&database).await, 0, "reply preceded commit");
-    assert_eq!(
-        database.commands.capacity(),
-        127,
+    assert!(
+        matches!(
+            database.add_event(&create_event_data(2)).await,
+            Err(WriteError::Unavailable)
+        ),
         "clones must share one queue"
     );
 
@@ -184,7 +191,7 @@ async fn admit_without_waiting(database: &Database, event: &NewEvent) {
 }
 
 async fn close_test_database(database: Database) {
-    database.readers.close().await;
+    database.db.readers().close().await;
 }
 
 #[tokio::test]
@@ -192,7 +199,7 @@ async fn full_queue_rejects_before_admission_and_shutdown_drains_dropped_replies
     let (directory, database, writer) = open(2).await;
     let migrations: Vec<(i64, bool)> =
         sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&database.readers)
+            .fetch_all(database.db.readers())
             .await
             .unwrap();
     assert!(!migrations.is_empty());
@@ -205,7 +212,6 @@ async fn full_queue_rejects_before_admission_and_shutdown_drains_dropped_replies
     let second_id = second.id;
     let mut retained = Box::pin(database.add_event(&second));
     assert!(poll!(retained.as_mut()).is_pending());
-    assert_eq!(database.commands.capacity(), 0);
     assert!(matches!(
         database.add_event(&create_event_data(2)).await,
         Err(WriteError::Unavailable)
@@ -228,7 +234,7 @@ async fn full_queue_rejects_before_admission_and_shutdown_drains_dropped_replies
     assert!(reopened.get_event(second_id).await.unwrap().is_some());
     let reopened_migrations: Vec<(i64, bool)> =
         sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&reopened.readers)
+            .fetch_all(reopened.db.readers())
             .await
             .unwrap();
     assert_eq!(reopened_migrations, migrations);
@@ -246,7 +252,10 @@ async fn waiting_writes_queue_behind_capacity_instead_of_failing() {
     let queued_event = create_event_data(2);
     let mut queued = Box::pin(database.add_event(&queued_event));
     assert!(poll!(queued.as_mut()).is_pending());
-    assert_eq!(database.commands.capacity(), 0);
+    assert!(matches!(
+        database.add_event(&create_event_data(2)).await,
+        Err(WriteError::Unavailable)
+    ));
     let mut waiting = Box::pin(database.record_attestation(event.id, MaybeScalar::Zero));
     assert!(poll!(waiting.as_mut()).is_pending());
 
@@ -263,6 +272,30 @@ async fn waiting_writes_queue_behind_capacity_instead_of_failing() {
     assert!(unattested.iter().all(|active| active.id != event.id));
     assert_eq!(unattested.len(), 1, "the queued event is still unattested");
     shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn waiting_write_fails_unavailable_once_writer_closes() {
+    let (_directory, database, writer) = open(1).await;
+    let (shutdown, task) = start(writer);
+    let event = add(&database, 2).await;
+    let (release, holder) = hold_write(&database).await;
+    let queued_event = create_event_data(2);
+    let mut queued = Box::pin(database.add_event(&queued_event));
+    assert!(poll!(queued.as_mut()).is_pending());
+
+    let mut waiting = Box::pin(database.record_attestation(event.id, MaybeScalar::Zero));
+    assert!(poll!(waiting.as_mut()).is_pending());
+
+    shutdown.cancel();
+    release.send(()).unwrap();
+    bounded(holder).await.unwrap().unwrap();
+    bounded(queued).await.unwrap();
+    assert!(matches!(
+        bounded(waiting).await,
+        Err(WriteError::Unavailable)
+    ));
     bounded(task).await.unwrap().unwrap();
 }
 
@@ -387,7 +420,7 @@ async fn entries_readings_and_scores_round_trip() {
 async fn readers_are_read_only_and_query_only() {
     let (_directory, database, writer) = open(8).await;
     let (shutdown, task) = start(writer);
-    let mut reader = database.readers.acquire().await.unwrap();
+    let mut reader = database.db.readers().acquire().await.unwrap();
     let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
         .fetch_one(&mut *reader)
         .await
@@ -729,7 +762,7 @@ async fn competing_settlements_commit_one_consistent_snapshot_and_reject_stale_w
     let blocks: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM event_settlement_blocks WHERE event_id = ?")
             .bind(event.id.to_string())
-            .fetch_one(&first.readers)
+            .fetch_one(first.db.readers())
             .await
             .unwrap();
     assert_eq!(
@@ -970,7 +1003,7 @@ async fn settlement_blocks_survive_restart_and_cannot_modify_signed_events() {
     let stored: String =
         sqlx::query_scalar("SELECT code FROM event_settlement_blocks WHERE event_id = ?")
             .bind(event.id.to_string())
-            .fetch_one(&database.readers)
+            .fetch_one(database.db.readers())
             .await
             .unwrap();
     assert_eq!(stored, block.code);

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     AppState, EtlRejected,
     auth::{Role, Signed},
-    database::WriteError,
+    database::{WriteError, is_sqlite_busy},
     events::MAX_LOCATIONS,
     events::{
         AddEventEntries, CreateEvent, EntryRejection, Event, EventFilter, EventSummary,
@@ -395,10 +395,18 @@ impl IntoResponse for Error {
             Error::InvalidEntries(EntryRejection::AlreadySubmitted) => StatusCode::CONFLICT,
             Error::InvalidEntries(_) => StatusCode::BAD_REQUEST,
             Error::WrongCoordinator(_) => StatusCode::FORBIDDEN,
-            // Rejected before admission: nothing was written, so the caller
-            // can retry once the queue drains or a new instance is ready.
+            // Rejected before admission or locked out across processes: nothing was
+            // written, so the caller can retry once the queue or lock clears.
             Error::Write(WriteError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
-            Error::Write(WriteError::OutcomeUnknown | WriteError::Database(_))
+            Error::Write(WriteError::Database(sqlx_error)) if is_sqlite_busy(sqlx_error) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Error::Read(sqlx_error) if is_sqlite_busy(sqlx_error) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Error::Write(
+                WriteError::OutcomeUnknown | WriteError::Database(_) | WriteError::Invariant(_),
+            )
             | Error::UnknownSource { .. }
             | Error::Key(_)
             | Error::KeyMismatch { .. }
@@ -412,6 +420,12 @@ impl IntoResponse for Error {
         let message = match &self {
             Error::Write(WriteError::Unavailable) => {
                 String::from("oracle is not accepting writes right now; retry later")
+            }
+            Error::Write(WriteError::Database(sqlx_error)) if is_sqlite_busy(sqlx_error) => {
+                String::from("oracle database is busy; retry later")
+            }
+            Error::Read(sqlx_error) if is_sqlite_busy(sqlx_error) => {
+                String::from("oracle database is busy; retry later")
             }
             // Admitted but the reply was lost: the write may have committed.
             Error::Write(WriteError::OutcomeUnknown) => {
@@ -432,5 +446,98 @@ impl IntoResponse for Error {
             warn!("oracle request rejected: {self}");
         }
         (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::fmt;
+
+    use axum::body::to_bytes;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeBusyDbError;
+
+    impl fmt::Display for FakeBusyDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("database is locked (private path detail)")
+        }
+    }
+
+    impl std::error::Error for FakeBusyDbError {}
+
+    impl sqlx::error::DatabaseError for FakeBusyDbError {
+        fn message(&self) -> &str {
+            "database is locked"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("5"))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[tokio::test]
+    async fn write_and_busy_errors_map_to_expected_http_statuses() {
+        for (error, expected_status, expected_message) in [
+            (
+                Error::Write(WriteError::Unavailable),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "oracle is not accepting writes right now; retry later",
+            ),
+            (
+                Error::Write(WriteError::Database(sqlx::Error::Database(Box::new(
+                    FakeBusyDbError,
+                )))),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "oracle database is busy; retry later",
+            ),
+            (
+                Error::Read(Box::new(sqlx::Error::Database(Box::new(FakeBusyDbError)))),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "oracle database is busy; retry later",
+            ),
+            (
+                Error::Write(WriteError::OutcomeUnknown),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "write outcome unknown; check the event before retrying",
+            ),
+            (
+                Error::Write(WriteError::Database(sqlx::Error::Protocol(
+                    "private sqlite detail".into(),
+                ))),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            ),
+            (
+                Error::Write(WriteError::Invariant("internal invariant")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            ),
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status(), expected_status);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, json!({ "error": expected_message }));
+        }
     }
 }

@@ -165,7 +165,12 @@ impl FromRequest<Arc<AppState>> for Signed {
                 MAX_REMEMBERED_EVENTS as i64,
             )
             .await
-            .map_err(|_| AuthError::Busy)?;
+            .map_err(|error| {
+                if !matches!(error, crate::database::WriteError::Unavailable) {
+                    log::warn!("auth replay guard database write failed: {error}");
+                }
+                AuthError::Busy
+            })?;
         if !claimed {
             return Err(AuthError::Replayed);
         }
