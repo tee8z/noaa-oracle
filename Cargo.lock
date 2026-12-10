@@ -1579,7 +1579,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "2.9.10"
+version = "2.9.11"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3180,7 +3180,7 @@ dependencies = [
 
 [[package]]
 name = "noaa-oracle-core"
-version = "2.9.10"
+version = "2.9.11"
 dependencies = [
  "anyhow",
  "log",
@@ -3307,7 +3307,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "oracle"
-version = "2.9.10"
+version = "2.9.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5026,8 +5026,9 @@ dependencies = [
 
 [[package]]
 name = "sole-writer"
-version = "0.2.3"
-source = "git+https://github.com/tee8z/sole-writer?rev=28e44a6306587add5b2349a773c636c0ba1ba56b#28e44a6306587add5b2349a773c636c0ba1ba56b"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e706d755269a7ab1c9979c5f1dc4b003a410238aba3dff51a853344f2b05df65"
 dependencies = [
  "anyhow",
  "futures",
@@ -5042,8 +5043,9 @@ dependencies = [
 
 [[package]]
 name = "sole-writer-macros"
-version = "0.2.3"
-source = "git+https://github.com/tee8z/sole-writer?rev=28e44a6306587add5b2349a773c636c0ba1ba56b#28e44a6306587add5b2349a773c636c0ba1ba56b"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9ca352e486af9f71ee2b9472df6e30ec3d2ab6058b762fc5cbfe7d1750dcd6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5383,7 +5385,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
