@@ -392,6 +392,9 @@ mod tests {
                 terms.scoring_rules = ScoringRules::Fixed;
                 terms.lines.clear();
             }),
+            ("scoring rules showdown", |s| {
+                observation(s).scoring_rules = ScoringRules::Showdown;
+            }),
             ("line lower", |s| observation(s).lines[0].lower = -2.0),
             ("line upper", |s| observation(s).lines[1].upper = 5.0),
             ("line window", |s| observation(s).lines[0].window_hours = 48),

@@ -196,6 +196,20 @@ pub enum EntryRejection {
         location: String,
         field: String,
     },
+    #[error("entry {0} must select exactly one captain pick for showdown scoring")]
+    MissingCaptain(Uuid),
+    #[error("entry {0} may select only one captain pick")]
+    MultipleCaptains(Uuid),
+    #[error("entry {0} cannot mark a captain pick under non-showdown scoring rules")]
+    CaptainNotAllowed(Uuid),
+    #[error("entry {entry} names captain {target}/{metric}, which is not one of its picks")]
+    InvalidCaptain {
+        entry: Uuid,
+        target: String,
+        metric: String,
+    },
+    #[error("entry {0} must mark captain on `picks` or `captain`, not both")]
+    CaptainFormat(Uuid),
 }
 
 /// A validated event with its announcement, ready to store.
@@ -297,7 +311,7 @@ impl NewEvent {
             )
             .map_err(EventRejection::Window)?;
         let scoring_rules = event.scoring_rules.unwrap_or_default();
-        if scoring_rules == ScoringRules::Lines
+        if scoring_rules.uses_lines()
             && let Some(metric) = metrics.iter().find(|metric| {
                 source
                     .metric(metric)
@@ -306,7 +320,7 @@ impl NewEvent {
         {
             return Err(EventRejection::NotCalibrated(metric.clone()));
         }
-        if event.lines_from_event.is_some() && scoring_rules != ScoringRules::Lines {
+        if event.lines_from_event.is_some() && !scoring_rules.uses_lines() {
             return Err(EventRejection::LinesFromEventNeedsLines);
         }
         let max_values = event.locations.len() * metrics.len();
@@ -369,7 +383,7 @@ impl NewEvent {
         if earlier.coordinator_pubkey != self.coordinator_pubkey {
             return Err(EventRejection::LinesSourceEventOtherCoordinator(event));
         }
-        if earlier.scoring_rules != ScoringRules::Lines {
+        if !earlier.scoring_rules.uses_lines() {
             return Err(EventRejection::LinesSourceEventNotLines(event));
         }
         if earlier.source != self.source {
@@ -567,7 +581,7 @@ pub fn validate_entries(
 /// The entry's picks, from whichever form it used, checked against the
 /// event: known targets, enabled metrics, no repeats, and a bounded count.
 fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, EntryRejection> {
-    let picks: Vec<Pick> = match (
+    let mut picks: Vec<Pick> = match (
         entry.picks.is_empty(),
         entry.expected_observations.is_empty(),
     ) {
@@ -580,6 +594,7 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
                     target: choice.stations.clone(),
                     metric: field.as_str().to_owned(),
                     prediction,
+                    captain: false,
                 })
             })
             .collect(),
@@ -616,6 +631,35 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
             entry.id,
             event.number_of_values_per_entry,
         ));
+    }
+    if let Some(captain) = &entry.captain {
+        if picks.iter().any(|pick| pick.captain) {
+            return Err(EntryRejection::CaptainFormat(entry.id));
+        }
+        let Some(matched) = picks
+            .iter_mut()
+            .find(|pick| pick.target == captain.target && pick.metric == captain.metric)
+        else {
+            return Err(EntryRejection::InvalidCaptain {
+                entry: entry.id,
+                target: captain.target.clone(),
+                metric: captain.metric.clone(),
+            });
+        };
+        matched.captain = true;
+    }
+    let captains = picks.iter().filter(|pick| pick.captain).count();
+    match event.scoring_rules {
+        ScoringRules::Showdown => match captains {
+            0 => return Err(EntryRejection::MissingCaptain(entry.id)),
+            1 => {}
+            _ => return Err(EntryRejection::MultipleCaptains(entry.id)),
+        },
+        ScoringRules::Fixed | ScoringRules::Lines => {
+            if captains > 0 {
+                return Err(EntryRejection::CaptainNotAllowed(entry.id));
+            }
+        }
     }
     Ok(picks)
 }
@@ -946,6 +990,13 @@ pub struct AddEventEntries {
     pub entries: Vec<AddEventEntry>,
 }
 
+/// Identifies the entry's 2× Captain pick when submitting `expected_observations`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct CaptainPick {
+    pub target: String,
+    pub metric: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AddEventEntry {
     /// Client needs to provide a valid Uuidv7
@@ -957,6 +1008,10 @@ pub struct AddEventEntry {
     /// NOAA-shaped predictions; use instead of `picks` for NOAA events
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_observations: Vec<WeatherChoices>,
+    /// Optional 2× Captain pick reference (required under `showdown` when using
+    /// `expected_observations`; omit if marking `captain: true` directly on `picks`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<CaptainPick>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -1464,8 +1519,10 @@ mod tests {
                 target: "9414290".into(),
                 metric: "high_tide_ft".into(),
                 prediction,
+                captain: false,
             }],
             expected_observations: vec![],
+            captain: None,
         };
         let now = OffsetDateTime::now_utc();
         let entries = validate_entries(
@@ -1528,8 +1585,10 @@ mod tests {
                 target: "KORD".into(),
                 metric: noaa::TEMP_HIGH.into(),
                 prediction: ValueOptions::Par,
+                captain: false,
             }],
             expected_observations: vec![],
+            captain: None,
         };
         let by_choices = entry(&event, vec![choice("KORD")]);
         let entries = validate_entries(
@@ -1541,12 +1600,101 @@ mod tests {
         assert_eq!(entries[0].picks, entries[1].picks);
     }
 
+    #[test]
+    fn showdown_entries_require_exactly_one_captain() {
+        let mut candidate = event(2, 1);
+        candidate.start_observation_date += Duration::hours(1);
+        candidate.end_observation_date += Duration::hours(1);
+        candidate.scoring_rules = Some(ScoringRules::Showdown);
+        candidate.number_of_values_per_entry = 2;
+        let event = record(build(candidate).unwrap());
+        let now = OffsetDateTime::now_utc();
+
+        let by_picks = AddEventEntry {
+            id: Uuid::now_v7(),
+            event_id: event.id,
+            picks: vec![
+                Pick {
+                    target: "KORD".into(),
+                    metric: noaa::TEMP_HIGH.into(),
+                    prediction: ValueOptions::Par,
+                    captain: true,
+                },
+                Pick {
+                    target: "KSAW".into(),
+                    metric: noaa::TEMP_HIGH.into(),
+                    prediction: ValueOptions::Over,
+                    captain: false,
+                },
+            ],
+            expected_observations: vec![],
+            captain: None,
+        };
+        let by_choices = AddEventEntry {
+            captain: Some(CaptainPick {
+                target: "KORD".into(),
+                metric: noaa::TEMP_HIGH.into(),
+            }),
+            ..entry(
+                &event,
+                vec![
+                    choice("KORD"),
+                    WeatherChoices {
+                        stations: "KSAW".into(),
+                        temp_high: Some(ValueOptions::Over),
+                        ..WeatherChoices::default()
+                    },
+                ],
+            )
+        };
+        let accepted =
+            validate_entries(&event, vec![by_picks.clone(), by_choices.clone()], now).unwrap();
+        assert_eq!(accepted[0].picks, accepted[1].picks);
+        assert!(accepted[0].picks[0].captain);
+        assert!(!accepted[0].picks[1].captain);
+
+        // Missing captain rejected on Showdown
+        let missing = entry(&event, vec![choice("KORD")]);
+        assert!(matches!(
+            validate_entries(&event, vec![missing, by_choices.clone()], now),
+            Err(EntryRejection::MissingCaptain(_))
+        ));
+
+        // Multiple captains rejected
+        let mut double = by_picks.clone();
+        double.picks[1].captain = true;
+        assert!(matches!(
+            validate_entries(&event, vec![double, by_choices.clone()], now),
+            Err(EntryRejection::MultipleCaptains(_))
+        ));
+
+        // Captain pointing to unpicked target/metric rejected
+        let mut bad_ref = by_choices.clone();
+        bad_ref.captain = Some(CaptainPick {
+            target: "KORD".into(),
+            metric: noaa::WIND_SPEED.into(),
+        });
+        assert!(matches!(
+            validate_entries(&event, vec![bad_ref, by_picks.clone()], now),
+            Err(EntryRejection::InvalidCaptain { .. })
+        ));
+
+        // Captain forbidden on Lines/Fixed
+        let mut lines_event = event.clone();
+        lines_event.scoring_rules = ScoringRules::Lines;
+        assert!(matches!(
+            validate_entries(&lines_event, vec![by_picks, by_choices], now),
+            Err(EntryRejection::CaptainNotAllowed(_))
+        ));
+    }
+
     fn entry(event: &EventRecord, choices: Vec<WeatherChoices>) -> AddEventEntry {
         AddEventEntry {
             id: Uuid::now_v7(),
             event_id: event.id,
             picks: vec![],
             expected_observations: choices,
+            captain: None,
         }
     }
 
@@ -1647,6 +1795,7 @@ mod tests {
                     target: choice.stations.clone(),
                     metric: field.as_str().to_owned(),
                     prediction,
+                    captain: false,
                 })
             })
             .collect();

@@ -33,8 +33,8 @@ pub use app_error::AppError;
 pub use config::{Cli, Configuration, setup_logger};
 pub use database::Database;
 pub use events::{
-    AddEventEntries, AddEventEntry, CreateEvent, Event, EventStatus, EventSummary, ScoringField,
-    ValueOptions, Weather, WeatherChoices, WeatherEntry,
+    AddEventEntries, AddEventEntry, CaptainPick, CreateEvent, Event, EventStatus, EventSummary,
+    ScoringField, ValueOptions, Weather, WeatherChoices, WeatherEntry,
 };
 pub use file_access::{FileData, FileParams, ParquetFileName};
 pub use routes::{ForecastRequest, ObservationRequest, TemperatureUnit};

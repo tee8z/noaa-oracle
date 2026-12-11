@@ -1638,6 +1638,100 @@ async fn lines_events_score_against_the_lines_they_were_created_with() {
     assert_attests(&test_app, &signed, &[0]);
 }
 
+/// Showdown events freeze lines like `lines`, require one 2× Captain pick per
+/// entry, score in granular integer tenths, and sign a statement with
+/// `scoring_rules = "showdown"`.
+#[tokio::test]
+async fn showdown_event_scores_granular_tenths_and_doubles_captain() {
+    use oracle::{CreateEvent, Event, EventStatus, scoring::ScoringRules};
+    let test_app = app_with_weather().await;
+    let now = test_app.clock.now();
+    let database = &test_app.state.database;
+    database
+        .replace_line_fits(
+            "noaa_weather",
+            24,
+            vec![
+                fitted_line(now, "KORD", "temp_high", -1.5, 1.5),
+                fitted_line(now, "", "temp_high", -2.5, 0.5),
+                fitted_line(now, "", "temp_low", -0.5, 1.5),
+                fitted_line(now, "", "wind_speed", -1.5, 1.5),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let create = CreateEvent {
+        scoring_rules: Some(ScoringRules::Showdown),
+        ..event_at(now)
+    };
+    let (status, body) = test_app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+    assert_eq!(event.scoring_rules, ScoringRules::Showdown);
+    assert_eq!(event.lines.len(), 6);
+
+    // KORD misses +5 / 0 / 0 and KSAW 0 / -0.6 / +3 (high / low / wind).
+    // Entry 0: KORD temp_high Over (half=1.5, 3.5 past 1.5 -> +29 => 129), KSAW temp_low Under (captain: half=1.0, 0.1 past -0.5 -> +1 => 101*2=202). Total = 331.
+    // Entry 1: KORD temp_high Par (0), KORD wind_speed Par (captain: mid=0.0, miss=0.0 -> 150*2=300). Total = 300.
+    // Entry 2: KSAW wind_speed Over (captain: half=1.5, 1.5 past 1.5 -> +13 => 113*2=226), KSAW temp_high Par (mid=-1.0, half=1.5, |0 - -1|=1.0 -> +17 => 117). Total = 343.
+    let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+    let entries = vec![
+        json!({
+            "id": ids[0],
+            "event_id": event.id,
+            "picks": [
+                {"target": "KORD", "metric": "temp_high", "prediction": "Over"},
+                {"target": "KSAW", "metric": "temp_low", "prediction": "Under", "captain": true},
+            ]
+        }),
+        json!({
+            "id": ids[1],
+            "event_id": event.id,
+            "expected_observations": [
+                {"stations": "KORD", "temp_high": "Par", "wind_speed": "Par"}
+            ],
+            "captain": {"target": "KORD", "metric": "wind_speed"}
+        }),
+        json!({
+            "id": ids[2],
+            "event_id": event.id,
+            "picks": [
+                {"target": "KSAW", "metric": "wind_speed", "prediction": "Over", "captain": true},
+                {"target": "KSAW", "metric": "temp_high", "prediction": "Par"},
+            ]
+        }),
+    ];
+    let (status, body) = test_app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Signed statement commits to scoring_rules = "showdown" and verifies.
+    let loaded = fetch(&test_app, event.id).await;
+    let signed_stmt = loaded.statement.as_ref().expect("statement signed");
+    let oracle::statement::Terms::Observation(terms) = &signed_stmt.statement.terms else {
+        panic!("expected observation terms");
+    };
+    assert_eq!(terms.scoring_rules, ScoringRules::Showdown);
+    assert!(loaded.entries[1].picks[1].captain);
+
+    test_app
+        .clock
+        .set(event.start_observation_date + Duration::hours(1));
+    test_app.run_etl().await;
+    let running = fetch(&test_app, event.id).await;
+    let base_scores: Vec<Option<i64>> = running.entries.iter().map(|e| e.base_score).collect();
+    assert_eq!(base_scores, vec![Some(331), Some(300), Some(343)]);
+
+    test_app.clock.set(event.signing_date);
+    test_app.run_etl().await;
+    let signed = fetch(&test_app, event.id).await;
+    assert_eq!(signed.status, EventStatus::Signed);
+    // Entry 2 (34.3 pts) beats Entry 0 (33.1 pts) cleanly with no tie!
+    assert_attests(&test_app, &signed, &[2]);
+}
+
 /// Without a fitted line, and no pooled one, a `lines` event is refused
 /// rather than scored some other way.
 #[tokio::test]
