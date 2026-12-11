@@ -21,6 +21,14 @@ pub const OVER_OR_UNDER_POINTS: u64 = 10;
 pub const PAR_POINTS: u64 = 20;
 /// Points for any right pick under `lines` rules.
 pub const LINE_POINTS: u64 = 10;
+/// Showdown scoring (in tenths of a point: 100 = 10.0 pts, 150 = 15.0 pts).
+pub const SHOWDOWN_BASE_TENTHS: u64 = 100;
+pub const SHOWDOWN_MAX_BONUS_TENTHS: u64 = 50;
+pub const SHOWDOWN_CAPTAIN_MULTIPLIER: u64 = 2;
+/// Bonus tenths per half-band past the cut on Over/Under (reaches max 50 at 4 half-bands).
+pub const SHOWDOWN_OU_SCALE: f64 = 12.5;
+/// Floor on half-band width so tiny/degenerate bands keep finite, well-scaled bonuses.
+pub const SHOWDOWN_MIN_HALF_WIDTH: f64 = 0.25;
 
 /// How an event scores its picks. Chosen when the event is created and
 /// stored with it.
@@ -34,6 +42,11 @@ pub enum ScoringRules {
     /// The event's lines, fixed when it was created: exactly one of Over,
     /// Par, and Under happens for each pick, and the right one earns 10.
     Lines,
+    /// DFS Showdown against the event's frozen lines: each right pick earns
+    /// 10.0–15.0 points (stored as integer tenths, 100–150) based on margin
+    /// past the cut or Par bullseye closeness, and each entry stars one 2×
+    /// Captain pick.
+    Showdown,
 }
 
 impl ScoringRules {
@@ -41,13 +54,27 @@ impl ScoringRules {
         match self {
             Self::Fixed => "fixed",
             Self::Lines => "lines",
+            Self::Showdown => "showdown",
         }
     }
 
     pub fn from_storage(value: &str) -> Option<Self> {
-        [Self::Fixed, Self::Lines]
+        [Self::Fixed, Self::Lines, Self::Showdown]
             .into_iter()
             .find(|rules| rules.as_str() == value)
+    }
+
+    /// Whether this scoring rule freezes and scores against per-target lines.
+    pub fn uses_lines(self) -> bool {
+        matches!(self, Self::Lines | Self::Showdown)
+    }
+
+    /// Format a `base_score` for human display (`63.4` for Showdown, `50` otherwise).
+    pub fn format_points(self, base_score: u64) -> String {
+        match self {
+            Self::Showdown => format!("{}.{}", base_score / 10, base_score % 10),
+            Self::Fixed | Self::Lines => base_score.to_string(),
+        }
     }
 }
 
@@ -56,6 +83,11 @@ impl ScoringRules {
 pub enum PickRule {
     Fixed(ParRule),
     Line(Band),
+    Showdown(Band),
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One prediction in an entry: `prediction` for `metric` at `target`.
@@ -64,6 +96,9 @@ pub struct Pick {
     pub target: String,
     pub metric: String,
     pub prediction: ValueOptions,
+    /// Marks the entry's 2× Captain pick under `showdown` rules.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub captain: bool,
 }
 
 /// Points for one prediction. Returns 0 when either value is missing.
@@ -110,10 +145,68 @@ pub fn line_points(prediction: &ValueOptions, band: Band, reading: &Reading) -> 
     }
 }
 
-pub fn pick_points(prediction: &ValueOptions, rule: PickRule, reading: &Reading) -> u64 {
+/// Points (in integer tenths) for one prediction under `showdown` rules:
+/// 100 base tenths (10.0 pts) plus up to 50 bonus tenths (+5.0 pts), doubled
+/// when `captain` is true. Returns 0 when wrong or either value is missing.
+pub fn showdown_points(
+    prediction: &ValueOptions,
+    band: Band,
+    reading: &Reading,
+    captain: bool,
+) -> u64 {
+    let (Some(baseline), Some(observed)) = (reading.baseline, reading.observed) else {
+        return 0;
+    };
+    if !baseline.is_finite() || !observed.is_finite() {
+        return 0;
+    }
+    let miss = observed - baseline;
+    let actual = band.outcome(miss);
+    if actual != *prediction {
+        return 0;
+    }
+    let half = ((band.upper - band.lower) / 2.0).max(SHOWDOWN_MIN_HALF_WIDTH);
+    let bonus_tenths = match actual {
+        ValueOptions::Par => {
+            let mid = (band.lower + band.upper) / 2.0;
+            let closeness = (1.0 - (miss - mid).abs() / half).clamp(0.0, 1.0);
+            (SHOWDOWN_MAX_BONUS_TENTHS as f64 * closeness).round() as u64
+        }
+        ValueOptions::Over => (((miss - band.upper) / half) * SHOWDOWN_OU_SCALE)
+            .clamp(0.0, SHOWDOWN_MAX_BONUS_TENTHS as f64)
+            .round() as u64,
+        ValueOptions::Under => (((band.lower - miss) / half) * SHOWDOWN_OU_SCALE)
+            .clamp(0.0, SHOWDOWN_MAX_BONUS_TENTHS as f64)
+            .round() as u64,
+    };
+    let tenths = SHOWDOWN_BASE_TENTHS + bonus_tenths.min(SHOWDOWN_MAX_BONUS_TENTHS);
+    if captain {
+        tenths * SHOWDOWN_CAPTAIN_MULTIPLIER
+    } else {
+        tenths
+    }
+}
+
+/// Miss cuts at which a `showdown` pair's score is already locked at the
+/// maximum +5.0 bonus despite a sensor outage: missing reports can only push a
+/// maximum higher or a minimum lower, so past these cuts neither the side nor
+/// the bonus tenths can change.
+pub fn showdown_settled_cuts(band: Band) -> (f64, f64) {
+    let half = ((band.upper - band.lower) / 2.0).max(SHOWDOWN_MIN_HALF_WIDTH);
+    let cap_reach = (SHOWDOWN_MAX_BONUS_TENTHS as f64 / SHOWDOWN_OU_SCALE) * half;
+    (band.lower - cap_reach, band.upper + cap_reach)
+}
+
+pub fn pick_points(
+    prediction: &ValueOptions,
+    rule: PickRule,
+    reading: &Reading,
+    captain: bool,
+) -> u64 {
     match rule {
         PickRule::Fixed(rule) => points(prediction, rule, reading),
         PickRule::Line(band) => line_points(prediction, band, reading),
+        PickRule::Showdown(band) => showdown_points(prediction, band, reading, captain),
     }
 }
 
@@ -134,7 +227,7 @@ pub fn base_score(
             let reading = readings
                 .iter()
                 .find(|reading| reading.target == pick.target && reading.metric == pick.metric)?;
-            Some(pick_points(&pick.prediction, rule, reading))
+            Some(pick_points(&pick.prediction, rule, reading, pick.captain))
         })
         .sum()
 }
@@ -291,11 +384,13 @@ mod tests {
                 target: "KORD".into(),
                 metric: "m".into(),
                 prediction: ValueOptions::Par,
+                captain: false,
             },
             Pick {
                 target: "KORD".into(),
                 metric: "other".into(),
                 prediction: ValueOptions::Par,
+                captain: false,
             },
         ];
         let rule = |_: &str, _: &str| Some(PickRule::Fixed(ParRule::Exact));
@@ -337,17 +432,95 @@ mod tests {
         };
         assert_eq!(line_points(&Par, band, &missing), 0);
         assert_eq!(
-            pick_points(&Par, PickRule::Line(band), &reading(70.0, 70.0)),
+            pick_points(&Par, PickRule::Line(band), &reading(70.0, 70.0), false),
             LINE_POINTS
         );
         assert_eq!(
-            pick_points(&Par, PickRule::Fixed(ParRule::Exact), &reading(70.0, 70.0)),
+            pick_points(
+                &Par,
+                PickRule::Fixed(ParRule::Exact),
+                &reading(70.0, 70.0),
+                false
+            ),
             PAR_POINTS
         );
     }
 
     #[test]
+    fn showdown_picks_score_granular_tenths_and_double_captain() {
+        use ValueOptions::{Over, Par, Under};
+        // Band [-1.0, 1.0]: mid = 0.0, half = 1.0, cap_reach = 4.0.
+        let band = Band {
+            lower: -1.0,
+            upper: 1.0,
+        };
+        // Dead-center Par: 100 + 50 = 150 (15.0 pts), 300 as Captain.
+        assert_eq!(
+            showdown_points(&Par, band, &reading(70.0, 70.0), false),
+            150
+        );
+        assert_eq!(showdown_points(&Par, band, &reading(70.0, 70.0), true), 300);
+        // Par boundary: 100 + 0 = 100 (10.0 pts), 200 as Captain.
+        assert_eq!(
+            showdown_points(&Par, band, &reading(70.0, 71.0), false),
+            100
+        );
+        assert_eq!(showdown_points(&Par, band, &reading(70.0, 69.0), true), 200);
+        // Par halfway from center to edge (miss = 0.5): 100 + 25 = 125.
+        assert_eq!(
+            showdown_points(&Par, band, &reading(70.0, 70.5), false),
+            125
+        );
+        // Over by 2 half-bands (miss = 3.0 -> 2.0 past upper 1.0): 100 + 25 = 125.
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, 73.0), false),
+            125
+        );
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, 73.0), true),
+            250
+        );
+        // Over capped at 4 half-bands (miss = 5.0 -> 4.0 past upper 1.0): 150.
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, 75.0), false),
+            150
+        );
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, 90.0), false),
+            150
+        );
+        // Under by 1 half-band (miss = -2.0 -> 1.0 below lower -1.0): 100 + 12.5 -> 113.
+        assert_eq!(
+            showdown_points(&Under, band, &reading(70.0, 68.0), false),
+            113
+        );
+        // Wrong side or missing/non-finite earns 0 even as Captain.
+        assert_eq!(showdown_points(&Over, band, &reading(70.0, 70.0), true), 0);
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, f64::NAN), true),
+            0
+        );
+        assert_eq!(showdown_settled_cuts(band), (-5.0, 5.0));
+        // Past the settled cuts, any further extreme still scores the cap (150).
+        let (lo, hi) = showdown_settled_cuts(band);
+        assert_eq!(
+            showdown_points(&Over, band, &reading(70.0, 70.0 + hi + 0.1), false),
+            150
+        );
+        assert_eq!(
+            showdown_points(&Under, band, &reading(70.0, 70.0 + lo - 0.1), false),
+            150
+        );
+        assert_eq!(ScoringRules::Showdown.format_points(634), "63.4");
+        assert_eq!(ScoringRules::Lines.format_points(50), "50");
+    }
+
+    #[test]
     fn scoring_rules_have_a_stable_encoding() {
+        assert_eq!(
+            serde_json::to_string(&ScoringRules::Showdown).unwrap(),
+            r#""showdown""#
+        );
         assert_eq!(
             serde_json::to_string(&ScoringRules::Lines).unwrap(),
             r#""lines""#
@@ -357,7 +530,14 @@ mod tests {
             r#""fixed""#
         );
         assert_eq!(ScoringRules::default(), ScoringRules::Fixed);
-        for rules in [ScoringRules::Fixed, ScoringRules::Lines] {
+        assert!(!ScoringRules::Fixed.uses_lines());
+        assert!(ScoringRules::Lines.uses_lines());
+        assert!(ScoringRules::Showdown.uses_lines());
+        for rules in [
+            ScoringRules::Fixed,
+            ScoringRules::Lines,
+            ScoringRules::Showdown,
+        ] {
             assert_eq!(ScoringRules::from_storage(rules.as_str()), Some(rules));
         }
     }

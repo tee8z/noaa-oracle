@@ -77,11 +77,13 @@ fn entry(event_id: Uuid, station: &str) -> Entry {
                 target: station.into(),
                 metric: "temp_high".into(),
                 prediction: ValueOptions::Over,
+                captain: false,
             },
             Pick {
                 target: station.into(),
                 metric: "wind_speed".into(),
                 prediction: ValueOptions::Par,
+                captain: false,
             },
         ],
         score: None,

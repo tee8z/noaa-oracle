@@ -201,6 +201,9 @@ pub fn event_detail_content(
                     dt { "Scoring" }
                     dd {
                         @match event.scoring_rules {
+                            ScoringRules::Showdown => {
+                                "Showdown: one of Over, Par, and Under happens for each pick; a right pick earns 10.0–15.0 points by margin or bullseye closeness, with one 2× Captain pick per entry."
+                            }
                             ScoringRules::Lines => {
                                 "Lines: one of Over, Par, and Under happens for each pick; a right pick earns "
                                 (LINE_POINTS) " points."
@@ -476,6 +479,7 @@ fn entries_table(event: &Event, num_winners: usize, signed: bool) -> Markup {
     let window = event.end_observation_date - event.start_observation_date;
     entries_list(
         &event.entries,
+        event.scoring_rules,
         num_winners,
         signed,
         &no_score_reason(nothing_observed, window),
@@ -484,6 +488,7 @@ fn entries_table(event: &Event, num_winners: usize, signed: bool) -> Markup {
 
 fn entries_list(
     entries: &[WeatherEntry],
+    scoring_rules: ScoringRules,
     num_winners: usize,
     signed: bool,
     no_score: &str,
@@ -534,7 +539,7 @@ fn entries_list(
                             td class="has-text-right" {
                                 @if no_points && signed {
                                     span class="muted" { "—" }
-                                } @else if let Some(points) = points(entry) {
+                                } @else if let Some(points) = points(entry, scoring_rules) {
                                     span class=(if paid { "entry-score paid" } else { "entry-score" }) {
                                         (points)
                                     }
@@ -552,9 +557,12 @@ fn entries_list(
 
 /// An entry's points. Events scored before
 /// points were stored show the stored score.
-fn points(entry: &WeatherEntry) -> Option<String> {
+fn points(entry: &WeatherEntry, scoring_rules: ScoringRules) -> Option<String> {
     match (entry.base_score, entry.score) {
-        (Some(points), _) => Some(format!("{points} pts")),
+        (Some(points), _) => {
+            let formatted = scoring_rules.format_points(points.max(0) as u64);
+            Some(format!("{formatted} pts"))
+        }
         (None, Some(score)) => Some(score.to_string()),
         (None, None) => None,
     }
@@ -660,7 +668,8 @@ mod tests {
             entry(2, Some(200_000), Some(20)),
         ];
         let original = entries.clone();
-        let html = entries_list(&entries, 1, true, "No-score outcome.").into_string();
+        let html =
+            entries_list(&entries, ScoringRules::Fixed, 1, true, "No-score outcome.").into_string();
         assert_eq!(
             displayed_ids(&html),
             vec![entries[2].id, entries[1].id, entries[0].id]
@@ -676,8 +685,27 @@ mod tests {
             entry(1, Some(190_001), Some(20)),
             entry(2, Some(200_000), Some(20)),
         ];
-        let html = entries_list(&entries, 1, true, "No-score outcome.").into_string();
+        let html =
+            entries_list(&entries, ScoringRules::Fixed, 1, true, "No-score outcome.").into_string();
         assert_eq!(displayed_ids(&html), vec![entries[1].id, entries[0].id]);
+    }
+
+    #[test]
+    fn showdown_entries_format_points_in_tenths() {
+        let entries = [
+            entry(1, Some(6_340_000), Some(634)),
+            entry(2, Some(5_100_000), Some(510)),
+        ];
+        let html = entries_list(
+            &entries,
+            ScoringRules::Showdown,
+            1,
+            true,
+            "No-score outcome.",
+        )
+        .into_string();
+        assert!(html.contains("63.4 pts"), "{html}");
+        assert!(html.contains("51.0 pts"), "{html}");
     }
 
     #[test]
@@ -705,7 +733,14 @@ mod tests {
                 "No-score outcome.",
             ),
         ] {
-            let html = entries_list(&entries, 1, signed, "No-score outcome.").into_string();
+            let html = entries_list(
+                &entries,
+                ScoringRules::Fixed,
+                1,
+                signed,
+                "No-score outcome.",
+            )
+            .into_string();
             assert!(html.contains(message));
             assert!(!html.contains("entry-score paid"));
             assert!(!html.contains("is-paid"));
@@ -953,7 +988,7 @@ mod tests {
             entry(1, Some(10_000), Some(0)),
             entry(2, Some(10_000), Some(0)),
         ];
-        let html = entries_list(&entries, 1, true, &reason).into_string();
+        let html = entries_list(&entries, ScoringRules::Fixed, 1, true, &reason).into_string();
         assert_eq!(html.matches(">No score<").count(), 2, "{html}");
         assert!(!html.contains("pts"), "{html}");
         assert!(!html.contains("10000"), "{html}");

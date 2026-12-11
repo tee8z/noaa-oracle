@@ -1121,6 +1121,7 @@ impl AppState {
                 crate::statement::ObservationTerms,
                 crate::statement::SignedStatement,
                 crate::events::WeatherEntry,
+                crate::events::CaptainPick,
                 crate::events::AddEventEntry,
                 crate::events::CreateEvent,
                 crate::routes::events::Pubkey,

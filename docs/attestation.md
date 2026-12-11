@@ -186,6 +186,25 @@ band on the miss `observed − baseline`. `Under` when the miss is below
 both included. Exactly one outcome happens, and a right pick earns 10
 points, otherwise 0. Values are compared unrounded.
 
+**Showdown** (`"scoring_rules": "showdown"`): DFS-style scoring against the
+same frozen lines as `lines`. Each entry must star exactly one pick as its
+2× Captain (`"captain": true` on `picks`, or `"captain": {"target": ..., "metric": ...}`
+when using `expected_observations`). A right pick earns `10.0` base points plus
+up to `5.0` bonus points in `0.1`-point increments, stored as integer tenths
+(`100` to `150`, or `200` to `300` for the Captain):
+
+- `half = max((upper − lower) / 2, 0.25)`
+- `Par`: `50 × clamp(1 − |miss − (lower + upper) / 2| / half, 0, 1)` bonus tenths
+  (bullseye at the midpoint earns `+5.0`, tapering to `+0.0` at the cuts).
+- `Over`: `clamp((miss − upper) / half × 12.5, 0, 50)` bonus tenths (reaches
+  `+5.0` at `4 × half` above `upper`).
+- `Under`: `clamp((lower − miss) / half × 12.5, 0, 50)` bonus tenths (reaches
+  `+5.0` at `4 × half` below `lower`).
+
+An outage-decided pair of a `showdown` event settles only once its partial
+extreme already lies past `lower − 4 × half` (lows) or `upper + 4 × half`
+(highs and wind), where the `+5.0` bonus is already locked at the cap.
+
 The oracle fits lines itself and refits them as windows end:
 
 - History: for every station the source tracks, the baseline and observation
@@ -314,7 +333,7 @@ fields:
 | `observation`: `start_observation_date`, `end_observation_date` | 8-byte big-endian signed integers each |
 | `observation`: `targets`, `scoring_fields` | 2-byte big-endian count, then each string |
 | `observation`: `number_of_values_per_entry` | 4-byte big-endian |
-| `observation`: `scoring_rules` | string: `fixed` or `lines` |
+| `observation`: `scoring_rules` | string: `fixed`, `lines`, or `showdown` |
 | `observation`: `lines` | 2-byte big-endian count, then each line |
 | each line: `target`, `metric` | strings |
 | each line: `lower`, `upper` | 8-byte big-endian IEEE 754 doubles, the exact values the event scores against |

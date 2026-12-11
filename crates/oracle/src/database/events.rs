@@ -304,14 +304,15 @@ impl EventStore {
                 .await?;
             for (position, pick) in entry.picks.iter().enumerate() {
                 sqlx::query(
-                    "INSERT INTO entry_picks (entry_id, position, target, metric, prediction)
-                     VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO entry_picks (entry_id, position, target, metric, prediction, captain)
+                     VALUES (?, ?, ?, ?, ?, ?)",
                 )
                 .bind(entry.id.to_string())
                 .bind(i64::try_from(position).unwrap_or(i64::MAX))
                 .bind(&pick.target)
                 .bind(&pick.metric)
                 .bind(pick.prediction.as_str())
+                .bind(i64::from(pick.captain))
                 .execute(&mut *conn)
                 .await?;
             }
@@ -535,7 +536,7 @@ impl EventStore {
         .fetch_all(pool)
         .await?;
         let pick_rows = sqlx::query(
-            "SELECT p.entry_id, p.target, p.metric, p.prediction
+            "SELECT p.entry_id, p.target, p.metric, p.prediction, p.captain
              FROM entry_picks p
              JOIN events_entries ee ON ee.id = p.entry_id
              WHERE ee.event_id = ? AND (? IS NULL OR ee.id = ?)
@@ -549,6 +550,7 @@ impl EventStore {
         let mut picks: HashMap<Uuid, Vec<Pick>> = HashMap::new();
         for row in &pick_rows {
             let prediction: String = row.try_get("prediction")?;
+            let captain: i64 = row.try_get("captain")?;
             picks
                 .entry(uuid_column(row, "entry_id")?)
                 .or_default()
@@ -558,6 +560,7 @@ impl EventStore {
                     prediction: ValueOptions::from_storage(&prediction).ok_or_else(|| {
                         decode_error("prediction", format!("unknown prediction {prediction:?}"))
                     })?,
+                    captain: captain != 0,
                 });
         }
         rows.iter()

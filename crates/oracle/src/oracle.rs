@@ -595,7 +595,7 @@ impl Oracle {
             NewEvent::build(event, &sources, &key, coordinator)
         })
         .await??;
-        if new_event.scoring_rules == ScoringRules::Lines {
+        if new_event.scoring_rules.uses_lines() {
             let window = ObservationWindow {
                 start: new_event.start_observation_date,
                 end: new_event.end_observation_date,
@@ -1050,6 +1050,18 @@ impl Oracle {
                         }
                     })
                     .collect(),
+                ScoringRules::Showdown => lines
+                    .iter()
+                    .map(|line| {
+                        let (lower, upper) = scoring::showdown_settled_cuts(line.band());
+                        LineCuts {
+                            target: line.target.clone(),
+                            metric: line.metric.clone(),
+                            lower,
+                            upper,
+                        }
+                    })
+                    .collect(),
                 ScoringRules::Fixed => Vec::new(),
             };
             let readings = source
@@ -1080,6 +1092,10 @@ impl Oracle {
                 .iter()
                 .find(|line| line.target == target && line.metric == metric)
                 .map(|line| PickRule::Line(line.band())),
+            ScoringRules::Showdown => lines
+                .iter()
+                .find(|line| line.target == target && line.metric == metric)
+                .map(|line| PickRule::Showdown(line.band())),
         };
         let scored = entries
             .iter()
@@ -1100,16 +1116,16 @@ impl Oracle {
         Ok(SettlementOutcome::Unchanged)
     }
 
-    /// The lines a `lines` event scores against; empty for `fixed` events.
+    /// The lines a `lines` or `showdown` event scores against; empty for `fixed` events.
     async fn scoring_lines(&self, event: &EventRecord) -> Result<Vec<Line>, Error> {
-        Ok(match event.scoring_rules {
-            ScoringRules::Fixed => vec![],
-            ScoringRules::Lines => self
-                .db
+        Ok(if event.scoring_rules.uses_lines() {
+            self.db
                 .event_lines(&[event.id])
                 .await?
                 .remove(&event.id)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+        } else {
+            vec![]
         })
     }
 
@@ -1181,10 +1197,10 @@ fn entry_scores(scored: &[Scored]) -> Vec<EntryScore> {
         .collect()
 }
 
-/// A `lines` event needs its line for every enabled pair; they are stored
-/// with the event, so a missing one means the record is damaged.
+/// A `lines` or `showdown` event needs its line for every enabled pair; they
+/// are stored with the event, so a missing one means the record is damaged.
 fn validate_lines(event: &EventRecord, lines: &[Line]) -> Result<(), SourceError> {
-    if event.scoring_rules != ScoringRules::Lines {
+    if !event.scoring_rules.uses_lines() {
         return Ok(());
     }
     let missing: Vec<String> = event
