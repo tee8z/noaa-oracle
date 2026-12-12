@@ -40,10 +40,12 @@ impl PartialFile {
         Ok((Self { partial, target }, file))
     }
 
-    /// Flushes the finished file to disk and moves it to its final name.
+    /// Flushes the finished file to disk, moves it to its final name, and syncs
+    /// the parent directory so the renamed entry survives power loss.
     pub fn commit(self) -> io::Result<()> {
         File::open(&self.partial)?.sync_all()?;
-        std::fs::rename(&self.partial, &self.target)
+        std::fs::rename(&self.partial, &self.target)?;
+        noaa_oracle_core::fs::sync_parent_dir(&self.target)
     }
 }
 

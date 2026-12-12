@@ -71,8 +71,10 @@ impl Artifact {
     }
 
     async fn mark(&self, kind: &str) -> Result<(), PublishError> {
-        tokio::fs::write(self.marker(kind), b"")
+        let marker = self.marker(kind);
+        tokio::task::spawn_blocking(move || noaa_oracle_core::fs::write_atomic(&marker, b""))
             .await
+            .map_err(|err| PublishError::Marker(io::Error::other(err)))?
             .map_err(PublishError::Marker)
     }
 }

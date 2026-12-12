@@ -10,8 +10,6 @@ use parquet_derive::ParquetRecordWriter;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use slog::{Logger, info, warn};
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339, macros::format_description};
@@ -25,6 +23,8 @@ use crate::{CityWeather, Metar, Units, XmlFetcher};
 #[cfg(test)]
 use crate::{ObservationData, parse_xml};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::fs::File;
 
 #[derive(Clone)]
 pub struct CurrentWeather {
@@ -828,25 +828,12 @@ struct ObservationAudit<'a> {
     issues: Vec<RejectedReport<'a>>,
 }
 
-/// Write and sync evidence before creating publishable data. Sidecars never pass
+/// Write and sync evidence atomically before creating publishable data. Sidecars never pass
 /// Artifact::from_path; failed runs retain evidence instead of publishing partial rows.
 fn persist_audit(path: &Path, audit: &ObservationAudit<'_>) -> Result<String, Error> {
     let json = serde_json::to_string(audit)?;
-    let mut file = File::create(path)?;
-    file.write_all(json.as_bytes())?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    sync_audit_directory(path)?;
+    noaa_oracle_core::fs::write_atomic(path, json.as_bytes())?;
     Ok(json)
-}
-
-#[cfg(unix)]
-fn sync_audit_directory(path: &Path) -> Result<(), std::io::Error> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()
 }
 
 pub struct ObservationService {
