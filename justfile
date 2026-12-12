@@ -158,6 +158,15 @@ fuzz-all seconds="10":
         cargo fuzz run "$target" -- -max_total_time={{seconds}}; \
     done
 
+# Run mutation testing with cargo-mutants (uses .cargo/mutants.toml)
+[positional-arguments]
+mutants *args:
+    env -u CARGO_TARGET_DIR cargo mutants --test-tool nextest "$@"
+
+# Run mutation testing scoped only to changes against `base` (default: master)
+mutants-diff base="master":
+    env -u CARGO_TARGET_DIR cargo mutants --test-tool nextest --in-diff <(git diff {{base}}...HEAD)
+
 # =============================================================================
 # Running Services
 # =============================================================================

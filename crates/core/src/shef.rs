@@ -271,4 +271,14 @@ mod tests {
         assert_eq!(aliases["PANC"], ["PANC"]);
         assert!(catalog_aliases(&xml.replace("num_results=\"3\"", "num_results=\"4\"")).is_err());
     }
+
+    #[test]
+    fn catalog_aliases_ignores_empty_and_non_alphanumeric_aliases() {
+        let xml = "<response><data_source name=\"stations\"/><errors/><warnings/><data num_results=\"2\"><Station><station_id>KDEN</station_id><iata_id></iata_id><country>US</country></Station><Station><station_id>KJFK</station_id><iata_id>jfk-1</iata_id><country>US</country></Station></data></response>";
+        let aliases = catalog_aliases(xml).unwrap();
+        assert!(!aliases.contains_key(""));
+        assert!(!aliases.contains_key("jfk-1"));
+        assert_eq!(aliases["KDEN"], ["KDEN"]);
+        assert_eq!(aliases["KJFK"], ["KJFK"]);
+    }
 }

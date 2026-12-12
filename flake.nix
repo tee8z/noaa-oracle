@@ -325,6 +325,8 @@
             pkgs.just
             pkgs.cargo-edit
             pkgs.cargo-machete
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
             # S3 and backup tools
             moto-env
             pkgs.awscli2
