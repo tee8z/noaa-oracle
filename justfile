@@ -134,6 +134,15 @@ fmt:
 # Local gate: formatting, Clippy, tests, and unused dependencies
 check: fmt-check clippy test machete
 
+# Run property-based tests (override case count with `just proptest 1024`)
+proptest cases="256":
+    #!/usr/bin/env bash
+    if [ -n "$IN_NIX_SHELL" ]; then
+        PROPTEST_CASES={{cases}} cargo test --workspace --test properties
+    else
+        nix develop -c env PROPTEST_CASES={{cases}} cargo test --workspace --test properties
+    fi
+
 # Type-check all libFuzzer targets under fuzz/ (run inside `nix develop .#fuzz`)
 fuzz-check:
     RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --bins

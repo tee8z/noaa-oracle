@@ -15,5 +15,8 @@ toml.workspace = true
 time.workspace = true
 serde-xml-rs = "0.8"
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true
