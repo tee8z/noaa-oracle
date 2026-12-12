@@ -53,6 +53,7 @@ aws-sdk-s3 = { version = "1.148", default-features = false, features = ["sigv4a"
 aws-config = { version = "1.12", features = ["behavior-version-latest"] }
 
 # Testing
+proptest = "1"
 tempfile = "3.27"
 
 # Suppress warnings from dependencies using non-standard cfg values

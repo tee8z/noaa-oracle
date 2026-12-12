@@ -15,13 +15,13 @@ use std::{
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Debug, PartialEq)]
-struct Window {
+pub struct Window {
     // The existing collector subtracts one second and requests a closed interval.
-    end: OffsetDateTime,
-    hours: u32,
+    pub end: OffsetDateTime,
+    pub hours: u32,
 }
 
-fn windows(end: OffsetDateTime, hours: u32) -> Result<Vec<Window>> {
+pub fn windows(end: OffsetDateTime, hours: u32) -> Result<Vec<Window>> {
     ensure!(
         (1..=96).contains(&hours),
         "backfill hours must be between 1 and 96"
