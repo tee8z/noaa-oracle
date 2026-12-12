@@ -667,10 +667,25 @@ impl Oracle {
             return Err(Error::WrongCoordinator(event_id));
         }
         let entries = validate_entries(&event, entries, self.now())?;
-        if !self.db.add_event_entries(event_id, entries.clone()).await? {
-            return Err(EntryRejection::AlreadySubmitted.into());
+        match self
+            .db
+            .submit_event_entries(event_id, coordinator, entries.clone(), self.clock.clone())
+            .await?
+        {
+            crate::database::SubmitEntriesOutcome::Added => {
+                Ok(entries.into_iter().map(WeatherEntry::from).collect())
+            }
+            crate::database::SubmitEntriesOutcome::AlreadySubmitted => {
+                Err(EntryRejection::AlreadySubmitted.into())
+            }
+            crate::database::SubmitEntriesOutcome::EventNotFound => {
+                Err(Error::EventNotFound(event_id))
+            }
+            crate::database::SubmitEntriesOutcome::WrongCoordinator => {
+                Err(Error::WrongCoordinator(event_id))
+            }
+            crate::database::SubmitEntriesOutcome::Closed => Err(EntryRejection::Closed.into()),
         }
-        Ok(entries.into_iter().map(WeatherEntry::from).collect())
     }
 
     pub async fn get_event_entry(

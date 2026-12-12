@@ -179,6 +179,8 @@ async fn selected_utc_day_uses_its_previous_day_forecast_and_preserves_refresh_c
         .times(1)
         .returning(|| Ok(mock_stations()));
     let app = spawn_app(Arc::new(weather)).await;
+    app.clock
+        .set(OffsetDateTime::parse("2024-08-12T12:00:00Z", &Rfc3339).unwrap());
 
     // The selected calendar day is expressed with an offset. Both the
     // query and refresh must preserve its UTC day, not the supplied offset.
@@ -868,6 +870,8 @@ async fn empty_weather_refresh_retains_requested_stations_and_selected_dates() {
         .times(1)
         .returning(|| Ok(mock_stations()));
     let app = spawn_app(Arc::new(weather)).await;
+    app.clock
+        .set(OffsetDateTime::parse("2024-08-12T12:00:00Z", &Rfc3339).unwrap());
     let (status, body) = app.get("/fragments/weather?stations=KORD,KBOS&start=2024-08-12T00:00:00Z&end=2024-08-13T00:00:00Z").await;
     assert!(status.is_success());
     let html = String::from_utf8(body.to_vec()).unwrap();
@@ -876,6 +880,30 @@ async fn empty_weather_refresh_retains_requested_stations_and_selected_dates() {
         weather_refresh_url(&html),
         "/fragments/weather?stations=KORD%2CKBOS&start=2024-08-12T00%3A00%3A00Z&end=2024-08-13T00%3A00%3A00Z&view=map"
     );
+}
+
+#[tokio::test]
+async fn historical_single_day_skips_public_forecast_overlay_outside_history_limit() {
+    let mut weather = MockWeatherAccess::new();
+    weather
+        .expect_observation_data()
+        .times(1)
+        .returning(|_, _| Ok(mock_observation_data()));
+    weather.expect_forecasts_data().never();
+    weather
+        .expect_stations()
+        .times(1)
+        .returning(|| Ok(mock_stations()));
+    let app = spawn_app(Arc::new(weather)).await;
+    app.clock
+        .set(OffsetDateTime::parse("2026-06-01T12:00:00Z", &Rfc3339).unwrap());
+    let (status, body) = app
+        .get("/fragments/weather?stations=KORD&start=2024-08-12T00:00:00Z&end=2024-08-13T00:00:00Z&view=list")
+        .await;
+    assert!(status.is_success());
+    let html = String::from_utf8(body.to_vec()).unwrap();
+    assert!(html.contains("KORD"));
+    assert!(html.contains("75°F"));
 }
 
 /// A search replaces only the list, so the search box keeps focus, and puts

@@ -15,11 +15,7 @@ use std::{io, path::Path as FsPath, sync::Arc};
 use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::{
-    AppState,
-    auth::{Role, Signed},
-    file_access::ParquetFileName,
-};
+use crate::{AppState, auth::SignedUploader, file_access::ParquetFileName};
 
 /// Every parquet file starts and ends with this magic.
 const PARQUET_MAGIC: &[u8] = b"PAR1";
@@ -42,11 +38,8 @@ const PARQUET_MAGIC: &[u8] = b"PAR1";
 pub async fn upload(
     State(state): State<Arc<AppState>>,
     Path(file_name): Path<String>,
-    signed: Signed,
+    SignedUploader(signed): SignedUploader,
 ) -> Response {
-    if let Err(error) = state.auth.require(Role::Uploader, &signed.pubkey) {
-        return error.into_response();
-    }
     // Only the daemon's naming scheme is accepted; the name selects the
     // date directory and is later interpolated into DuckDB queries.
     let file = match ParquetFileName::parse(&file_name) {

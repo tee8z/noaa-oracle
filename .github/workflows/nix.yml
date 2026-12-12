@@ -34,20 +34,20 @@ jobs:
     name: Nix Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # One archive avoids a GitHub API request for every vendored crate.
       # Nix still selects substitutes by their exact store paths.
       - name: Restore Nix check outputs
         id: nix-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/nix-check-cache
           key: oracle-nix-check-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/ci-nix-cache.sh') }}
           restore-keys: oracle-nix-check-${{ runner.os }}-${{ runner.arch }}-
       - run: mkdir -p "$RUNNER_TEMP/nix-check-cache"
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main
         with:
           extra-conf: |
             extra-substituters = file://${{ runner.temp }}/nix-check-cache?trusted=1
@@ -61,7 +61,7 @@ jobs:
           bash scripts/ci-nix-cache.sh save "$RUNNER_TEMP/nix-check-cache" \
             .#checks.x86_64-linux.oracle .#checks.x86_64-linux.daemon \
             .#checks.x86_64-linux.clippy .#checks.x86_64-linux.fmt
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: steps.nix-cache.outputs.cache-hit != 'true'
         with:
           path: ${{ runner.temp }}/nix-check-cache

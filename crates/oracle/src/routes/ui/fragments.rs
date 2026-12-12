@@ -43,6 +43,7 @@ pub struct WeatherQuery {
 /// tabs, adding a station and the five-minute refresh get the section; a
 /// search (`HX-Target: weather-list`) gets only the list.
 pub async fn weather_handler(
+    operator: Option<axum::Extension<super::OperatorView>>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Query(query): Query<WeatherQuery>,
@@ -71,6 +72,7 @@ pub async fn weather_handler(
             start,
             end,
             super::local_day::reader_calendar(&headers),
+            operator.is_some(),
         ),
         state.stations()
     );

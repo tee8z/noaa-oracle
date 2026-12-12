@@ -116,7 +116,7 @@ async fn build_dashboard_data(
 
     let (counts, (weather, default_airports)) = tokio::join!(
         state.oracle.event_counts(operator),
-        get_latest_weather(state, station_ids, start, end, calendar)
+        get_latest_weather(state, station_ids, start, end, calendar, operator)
     );
     let counts = counts.unwrap_or_else(|error| {
         log::error!("event counts: {error:#}");
@@ -163,10 +163,11 @@ async fn get_latest_weather(
     start: Option<OffsetDateTime>,
     end: Option<OffsetDateTime>,
     calendar: Calendar,
+    operator: bool,
 ) -> (Arc<Vec<WeatherDisplay>>, bool) {
     if let Some(station_ids) = station_ids {
         let weather_data =
-            super::weather::load_weather(state, station_ids, start, end, calendar).await;
+            super::weather::load_weather(state, station_ids, start, end, calendar, operator).await;
         return (weather_data, false);
     }
     // Query only the default airports: a forecast query over every station
@@ -177,6 +178,7 @@ async fn get_latest_weather(
         start,
         end,
         calendar,
+        operator,
     )
     .await;
     if !weather_data.is_empty() {
@@ -193,7 +195,8 @@ async fn get_latest_weather(
     if first.is_empty() {
         return (Arc::default(), false);
     }
-    let weather_data = super::weather::load_weather(state, &first, start, end, calendar).await;
+    let weather_data =
+        super::weather::load_weather(state, &first, start, end, calendar, operator).await;
     // The first stations by id, in the order they were chosen.
     let mut sorted: Vec<_> = weather_data.iter().collect();
     sorted.sort_by(|a, b| a.station_id.cmp(&b.station_id));

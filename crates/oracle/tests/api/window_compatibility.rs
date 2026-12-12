@@ -148,6 +148,7 @@ async fn an_unavailable_assessment_cannot_look_like_a_compatible_empty_window() 
         .expect_precipitation_station_capabilities()
         .returning(|_| Ok(vec![]));
     let app = spawn_app(Arc::new(weather)).await;
+    app.clock.set(datetime!(2026-09-27 00:00 UTC));
     let (status, _) = app
         .get(&format!(
             "/stations/window-compatibility?{WINDOW}&station_ids=KORD"
@@ -196,6 +197,7 @@ async fn ambiguous_or_nonfinite_forecasts_are_explicitly_unavailable() {
         .expect_precipitation_station_capabilities()
         .returning(|_| Ok(vec![]));
     let app = spawn_app(Arc::new(weather)).await;
+    app.clock.set(datetime!(2026-09-27 00:00 UTC));
     let response: Value = app
         .get_json(&format!(
             "/stations/window-compatibility?{WINDOW}&station_ids=KORD"
@@ -234,4 +236,55 @@ async fn repeated_plans_are_kept_and_observation_status_follows_the_clock() {
     assert_eq!(again["evaluated_at"], first["evaluated_at"]);
     assert_eq!(again["forecasts"], first["forecasts"]);
     assert_eq!(again["observations"], "not_assessed");
+}
+
+#[tokio::test]
+async fn public_window_compatibility_rejects_old_history_and_canonicalizes_cache_key() {
+    let mut weather = MockWeatherAccess::new();
+    weather
+        .expect_forecast_assessment()
+        .times(1)
+        .returning(|_, _| {
+            Ok(vec![
+                ForecastAssessment {
+                    station_id: "KORD".into(),
+                    metric: "wind_speed".into(),
+                    value: Some(10.0),
+                    reason: None,
+                    native_intervals: vec![],
+                },
+                ForecastAssessment {
+                    station_id: "KSAW".into(),
+                    metric: "wind_speed".into(),
+                    value: Some(12.0),
+                    reason: None,
+                    native_intervals: vec![],
+                },
+            ])
+        });
+    weather
+        .expect_precipitation_station_capabilities()
+        .times(1)
+        .returning(|_| Ok(vec!["KORD".into()]));
+    let app = spawn_app(Arc::new(weather)).await;
+    app.clock.set(datetime!(2026-09-27 00:00 UTC));
+
+    // Historical window older than PUBLIC_FORECAST_HISTORY (10 days) is refused before DuckDB.
+    let (status, _) = app
+        .get("/stations/window-compatibility?start=2026-08-01T00:00:00Z&end=2026-08-02T00:00:00Z&station_ids=KORD")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Reordered stations + subsecond jitter reuse the same cached plan while preserving request order.
+    let first: Value = app
+        .get_json(&format!(
+            "/stations/window-compatibility?{WINDOW}&station_ids=KORD,KSAW&metrics=wind_speed"
+        ))
+        .await;
+    let reordered: Value = app
+        .get_json("/stations/window-compatibility?start=2026-09-28T00:00:00.500Z&end=2026-09-28T06:00:00.250Z&station_ids=KSAW,KORD&metrics=wind_speed")
+        .await;
+    assert_eq!(first["forecasts"][0]["station_id"], "KORD");
+    assert_eq!(reordered["forecasts"][0]["station_id"], "KSAW");
+    assert_eq!(reordered["evaluated_at"], first["evaluated_at"]);
 }

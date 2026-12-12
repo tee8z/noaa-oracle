@@ -280,6 +280,12 @@ async fn collect_inner(
     end: OffsetDateTime,
     query_end: OffsetDateTime,
 ) -> Result<()> {
+    if fetch.bytes > BODY_BUDGET {
+        return Err(fetch_problem(
+            "budget",
+            "RR7 station catalog exceeds evidence-size budget",
+        ));
+    }
     let mapping_hash = archive(
         &mut output.sources,
         STATION_CATALOG_URL,
@@ -364,20 +370,36 @@ async fn collect_inner(
     // Preserve fresh forward intervals first when a long lookback exceeds the budget.
     // Any older missing interval still prevents a complete settlement chain.
     products.sort_by_key(|(_, issued)| std::cmp::Reverse(*issued));
-    for (id, indexed_issue) in products {
+    let total_products = products.len();
+    for (index, (id, indexed_issue)) in products.into_iter().enumerate() {
         let url = format!("{PRODUCTS_URL}/{id}");
         let (body, hash, received) = match fetch.get(&url, output).await {
             Ok(value) => value,
             Err(error) => {
+                let kind = error
+                    .downcast_ref::<FetchProblem>()
+                    .map(|failure| failure.kind)
+                    .unwrap_or("response");
+                if kind == "budget" {
+                    let remaining = total_products - index;
+                    issue(
+                        output,
+                        output.supported_stations.clone(),
+                        start,
+                        end,
+                        kind,
+                        format!(
+                            "{url}: {error:#} (stopped with {remaining} remaining RR7 products)"
+                        ),
+                    );
+                    break;
+                }
                 issue(
                     output,
                     output.supported_stations.clone(),
                     start,
                     end,
-                    error
-                        .downcast_ref::<FetchProblem>()
-                        .map(|failure| failure.kind)
-                        .unwrap_or("response"),
+                    kind,
                     format!("{url}: {error:#}"),
                 );
                 continue;

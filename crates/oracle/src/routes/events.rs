@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, EtlRejected,
-    auth::{Role, Signed},
+    auth::{SignedCoordinator, SignedUploader},
     database::{WriteError, is_sqlite_busy},
     events::MAX_LOCATIONS,
     events::{
@@ -258,10 +258,10 @@ pub async fn list_events(
         (status = FORBIDDEN, description = "Signer is not an allowed coordinator"),
         (status = SERVICE_UNAVAILABLE, description = "The oracle is shutting down or its write queue is full; retry later", body = ErrorBody),
     ))]
-pub async fn create_event(State(state): State<Arc<AppState>>, signed: Signed) -> Response {
-    if let Err(error) = state.auth.require(Role::Coordinator, &signed.pubkey) {
-        return error.into_response();
-    }
+pub async fn create_event(
+    State(state): State<Arc<AppState>>,
+    SignedCoordinator(signed): SignedCoordinator,
+) -> Response {
     let event: CreateEvent = match json_body(&signed.body) {
         Ok(event) => event,
         Err(rejection) => return rejection,
@@ -306,11 +306,8 @@ pub async fn get_event(
 pub async fn add_event_entries(
     State(state): State<Arc<AppState>>,
     Path(event_id): Path<Uuid>,
-    signed: Signed,
+    SignedCoordinator(signed): SignedCoordinator,
 ) -> Response {
-    if let Err(error) = state.auth.require(Role::Coordinator, &signed.pubkey) {
-        return error.into_response();
-    }
     let body: AddEventEntries = match json_body(&signed.body) {
         Ok(body) => body,
         Err(rejection) => return rejection,
@@ -361,10 +358,11 @@ pub async fn get_event_entry(
         (status = CONFLICT, description = "Processing is already running"),
         (status = SERVICE_UNAVAILABLE, description = "The oracle is shutting down"),
     ))]
-pub async fn update_data(State(state): State<Arc<AppState>>, signed: Signed) -> Response {
-    if let Err(error) = state.auth.require(Role::Uploader, &signed.pubkey) {
-        return error.into_response();
-    }
+pub async fn update_data(
+    State(state): State<Arc<AppState>>,
+    SignedUploader(signed): SignedUploader,
+) -> Response {
+    let _ = signed;
     match state.start_etl() {
         Ok(etl_process_id) => {
             info!("accepted etl process: {etl_process_id}");

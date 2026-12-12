@@ -7,7 +7,7 @@ use crate::{
     AppState, ForecastRequest, ObservationRequest, TemperatureUnit,
     cache::Cached,
     calendar::Calendar,
-    routes::stations::MAX_STATIONS,
+    routes::stations::{MAX_STATIONS, PUBLIC_FORECAST_HISTORY},
     templates::fragments::{ObservationPeriod, WeatherDisplay, weather::with_parameters},
     weather_data::validate_station_id,
 };
@@ -122,8 +122,19 @@ impl WeatherKey {
         } else {
             calendar
         };
+        let mut stations = station_ids.to_vec();
+        stations.sort_unstable();
+        stations.dedup();
+        let truncate_secs = |ts: Option<OffsetDateTime>| {
+            ts.map(|t| {
+                let utc = t.to_offset(UtcOffset::UTC);
+                utc.replace_nanosecond(0).unwrap_or(utc)
+            })
+        };
+        let start = truncate_secs(start);
+        let end = truncate_secs(end);
         Self {
-            stations: station_ids.to_vec(),
+            stations,
             start,
             end,
             calendar,
@@ -152,8 +163,10 @@ pub(super) async fn load_weather(
     start: Option<OffsetDateTime>,
     end: Option<OffsetDateTime>,
     calendar: Calendar,
+    operator: bool,
 ) -> Arc<Vec<WeatherDisplay>> {
-    let key = WeatherKey::new(station_ids, start, end, calendar, OffsetDateTime::now_utc());
+    let now = state.oracle.now();
+    let key = WeatherKey::new(station_ids, start, end, calendar, now);
     match state.cached_weather(&key) {
         Cached::Fresh(weather) => weather,
         Cached::Stale { value, refresh } => {
@@ -182,6 +195,7 @@ pub(super) async fn load_weather(
                 start,
                 end,
                 calendar,
+                operator,
                 QuerySchedule::Parallel,
             )
             .await;
@@ -204,6 +218,7 @@ pub(super) async fn refresh_weather(state: &Arc<AppState>, key: WeatherKey) {
         key.start,
         key.end,
         key.calendar,
+        false,
         QuerySchedule::Serial,
     )
     .await;
@@ -224,9 +239,10 @@ async fn build_weather(
     start: Option<OffsetDateTime>,
     end: Option<OffsetDateTime>,
     calendar: Calendar,
+    operator: bool,
     schedule: QuerySchedule,
 ) -> (Vec<WeatherDisplay>, bool) {
-    let now = OffsetDateTime::now_utc();
+    let now = state.oracle.now();
     let selected = start.is_some() || end.is_some();
     let calendar = if selected { Calendar::Utc } else { calendar };
     let start = start
@@ -298,7 +314,11 @@ async fn build_weather(
             ),
             schedule.join(
                 async {
-                    if single_day {
+                    let forecast_allowed = operator
+                        || forecast_request
+                            .generated_start
+                            .is_some_and(|gs| gs >= now - PUBLIC_FORECAST_HISTORY);
+                    if single_day && forecast_allowed {
                         state
                             .weather_db
                             .calendar_forecasts(&forecast_request, station_ids.to_vec(), calendar)

@@ -749,6 +749,12 @@ const STATIONS_PER_REQUEST: usize = 50;
 const CONCURRENT_REQUESTS: usize = 4;
 /// Attempts per request before its batch counts as failed.
 const FETCH_ATTEMPTS: u32 = 3;
+/// Hard ceiling on station batches per forecast run.
+const MAX_FORECAST_BATCHES: usize = 200;
+/// Hard ceiling on total forecast rows written to a single artifact.
+const MAX_FORECAST_ROWS: usize = 500_000;
+/// Hard ceiling on uncompressed Parquet footer source-document metadata bytes.
+const MAX_FORECAST_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 
 /// What one forecast run produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,6 +863,12 @@ impl ForecastService {
         writer: &mut SerializedFileWriter<std::fs::File>,
     ) -> Result<ForecastReport, Error> {
         let batches = split_cityweather(city_weather.clone(), STATIONS_PER_REQUEST);
+        if batches.len() > MAX_FORECAST_BATCHES {
+            return Err(anyhow!(
+                "forecast station list requires {} batches, exceeding cap of {MAX_FORECAST_BATCHES}",
+                batches.len()
+            ));
+        }
         let stations = &StationLookup::new(city_weather, &self.logger);
         let mut report = ForecastReport {
             expected_stations: city_weather.city_data.len(),
@@ -864,6 +876,7 @@ impl ForecastService {
             rows: 0,
             failed_batches: 0,
         };
+        let mut footer_bytes: usize = 0;
         let mut results = stream::iter(batches)
             .map(|batch| async move {
                 let url = get_url(&batch)?;
@@ -879,6 +892,14 @@ impl ForecastService {
                     continue;
                 }
             };
+            let doc_bytes = batch.source_document.key.len()
+                + batch.source_document.value.as_ref().map_or(0, String::len);
+            footer_bytes = footer_bytes.saturating_add(doc_bytes);
+            if footer_bytes > MAX_FORECAST_FOOTER_BYTES {
+                return Err(anyhow!(
+                    "forecast source metadata exceeded {MAX_FORECAST_FOOTER_BYTES} byte budget"
+                ));
+            }
             writer.append_key_value_metadata(batch.source_document);
             let mut batch_forecasts = Vec::new();
             for (station_id, all_forecasts) in &batch.rows {
@@ -910,6 +931,9 @@ impl ForecastService {
             if batch_forecasts.is_empty() {
                 continue;
             }
+            if report.rows.saturating_add(batch_forecasts.len()) > MAX_FORECAST_ROWS {
+                return Err(anyhow!("forecast rows exceeded cap of {MAX_FORECAST_ROWS}"));
+            }
             let mut row_group = writer
                 .next_row_group()
                 .map_err(|e| anyhow!("failed to create row group: {}", e))?;
@@ -935,9 +959,13 @@ impl ForecastService {
         let mut delay = StdDuration::from_secs(5);
         let mut attempt = 1;
         let xml = loop {
-            match self.fetcher.fetch_xml(url).await {
+            match self
+                .fetcher
+                .fetch_xml_limited(url, crate::MAX_FORECAST_XML_BYTES)
+                .await
+            {
                 Ok(xml) => break xml,
-                Err(error) if attempt < FETCH_ATTEMPTS => {
+                Err(error) if attempt < FETCH_ATTEMPTS && is_retriable_forecast_error(&error) => {
                     error!(
                         self.logger,
                         "forecast request attempt {} failed, retrying in {:?}: {}",
@@ -981,6 +1009,23 @@ impl ForecastService {
             rows,
             source_document: forecast_source_document(&xml, url, &received_at, &xml_sha256).await?,
         })
+    }
+}
+
+fn is_retriable_forecast_error(error: &crate::FetchError) -> bool {
+    match error {
+        crate::FetchError::TooLarge { .. }
+        | crate::FetchError::NotUtf8 { .. }
+        | crate::FetchError::DisallowedUrl { .. }
+        | crate::FetchError::Client(_) => false,
+        crate::FetchError::Status { status, .. } => {
+            !status.is_client_error()
+                || matches!(
+                    *status,
+                    reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+                )
+        }
+        crate::FetchError::Request { .. } | crate::FetchError::Body { .. } => true,
     }
 }
 

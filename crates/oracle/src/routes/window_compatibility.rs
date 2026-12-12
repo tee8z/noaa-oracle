@@ -18,7 +18,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::{
     AppError, AppState,
     heavy::Turns,
-    routes::{ForecastRequest, TemperatureUnit},
+    routes::{Audience, ForecastRequest, TemperatureUnit, stations::PUBLIC_FORECAST_HISTORY},
     sources::noaa::{
         HUMIDITY, RAIN_AMT, SNOW_AMT, TEMP_HIGH, TEMP_LOW, WIND_DIRECTION, WIND_SPEED,
     },
@@ -259,19 +259,43 @@ fn metric_compatibility(
     )
 )]
 pub async fn window_compatibility(
+    audience: Audience,
     State(state): State<Arc<AppState>>,
     Query(request): Query<WindowCompatibilityRequest>,
 ) -> Result<Json<WindowCompatibility>, AppError> {
     let (stations, metrics) = request.checked()?;
+    let now = state.oracle.now();
+    let start_utc = request.start.to_offset(UtcOffset::UTC);
+    let end_utc = request.end.to_offset(UtcOffset::UTC);
+    if audience == Audience::Public {
+        let issued_end = now.min(start_utc.saturating_sub(Duration::nanoseconds(1)));
+        if issued_end < now - PUBLIC_FORECAST_HISTORY {
+            return Err(invalid(format!(
+                "window-compatibility covers forecasts from the last {} days only; older archives are listed at /files",
+                PUBLIC_FORECAST_HISTORY.whole_days()
+            )));
+        }
+    }
+    // Canonicalize the cache key (whole-second timestamps and sorted lists)
+    // so nanosecond or parameter-order variations cannot bust the cache.
+    let mut key_stations = stations.clone();
+    key_stations.sort_unstable();
+    let mut key_metrics = metrics.clone();
+    key_metrics.sort_unstable();
     let key = PlanKey {
-        start: request.start.to_offset(UtcOffset::UTC),
-        end: request.end.to_offset(UtcOffset::UTC),
-        stations,
-        metrics,
+        start: start_utc.replace_nanosecond(0).unwrap_or(start_utc),
+        end: end_utc.replace_nanosecond(0).unwrap_or(end_utc),
+        stations: key_stations,
+        metrics: key_metrics,
     };
     let generation = state.data_generation();
     let builder = state.clone();
-    let assessed = key.clone();
+    let assess_key = PlanKey {
+        start: start_utc,
+        end: end_utc,
+        stations: stations.clone(),
+        metrics: metrics.clone(),
+    };
     let plan = state
         .plans()
         .get(
@@ -279,14 +303,44 @@ pub async fn window_compatibility(
             Turns::One,
             key,
             generation,
-            move || async move { assess(&builder, assessed).await.map(Arc::new) },
+            move || async move { assess(&builder, assess_key).await.map(Arc::new) },
         )
         .await
         .map_err(|error| state.turned_away(error))?;
     // Kept assessments say when they were made; whether observations can
-    // exist yet depends on the time asked.
+    // exist yet depends on the time asked. Reorder to match the caller's request.
     let mut plan = plan.as_ref().clone();
-    plan.observations = observation_status(plan.requested_window.end, state.oracle.now());
+    plan.observations = observation_status(end_utc, state.oracle.now());
+    plan.requested_window = RequestedWindow {
+        start: start_utc,
+        end: end_utc,
+        station_ids: stations.clone(),
+        metrics: metrics.clone(),
+    };
+    let forecast_by_pair: std::collections::HashMap<(String, String), MetricCompatibility> = plan
+        .forecasts
+        .into_iter()
+        .map(|item| ((item.station_id.clone(), item.metric.clone()), item))
+        .collect();
+    plan.forecasts = stations
+        .iter()
+        .flat_map(|station| {
+            metrics.iter().filter_map(|metric| {
+                forecast_by_pair
+                    .get(&(station.clone(), metric.clone()))
+                    .cloned()
+            })
+        })
+        .collect();
+    let station_by_id: std::collections::HashMap<String, StationCapability> = plan
+        .stations
+        .into_iter()
+        .map(|item| (item.station_id.clone(), item))
+        .collect();
+    plan.stations = stations
+        .iter()
+        .filter_map(|station| station_by_id.get(station).cloned())
+        .collect();
     Ok(Json(plan))
 }
 

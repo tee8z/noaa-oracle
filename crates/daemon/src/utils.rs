@@ -21,8 +21,20 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 /// Largest response body accepted from NOAA, compressed or not.
 pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest per-batch forecast XML document (matches oracle verification cap).
+pub const MAX_FORECAST_XML_BYTES: u64 = 16 * 1024 * 1024;
 /// Largest decompressed gzip body; a larger one is treated as hostile.
-pub const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum HTTP redirects followed for NOAA upstream fetches.
+const MAX_REDIRECTS: usize = 3;
+/// Hostnames allowed for NOAA upstream requests and redirect targets.
+const ALLOWED_NOAA_HOSTS: &[&str] = &[
+    "aviationweather.gov",
+    "api.weather.gov",
+    "graphical.weather.gov",
+    "digital.weather.gov",
+    "www.weather.gov",
+];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -387,8 +399,36 @@ pub enum FetchError {
     TooLarge { url: String, limit: u64 },
     #[error("{url} returned text that is not UTF-8")]
     NotUtf8 { url: String },
+    #[error("disallowed upstream URL or redirect target: {url}")]
+    DisallowedUrl { url: String },
     #[error("failed to build the HTTP client")]
     Client(#[source] reqwest::Error),
+}
+
+fn is_allowed_noaa_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            ALLOWED_NOAA_HOSTS
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn is_allowed_request_url(url: &Url) -> bool {
+    if is_allowed_noaa_url(url) {
+        return true;
+    }
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return true;
+    }
+    false
 }
 
 /// Fetches NOAA documents with one shared client, a rate limit, transient
@@ -409,9 +449,19 @@ impl XmlFetcher {
         user_agent: &str,
         rate_limiter: Arc<Mutex<RateLimiter>>,
     ) -> Result<XmlFetcher, FetchError> {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            if !is_allowed_noaa_url(attempt.url()) {
+                return attempt.error("redirect target is not an allowlisted HTTPS NOAA host");
+            }
+            attempt.follow()
+        });
         let client = Client::builder()
             .user_agent(user_agent)
             .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(redirect_policy)
             .build()
             .map_err(FetchError::Client)?;
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
@@ -426,7 +476,16 @@ impl XmlFetcher {
         })
     }
 
-    async fn get(&self, url: &str, timeout: Duration) -> Result<reqwest::Response, FetchError> {
+    async fn get(
+        &self,
+        url: &str,
+        timeout: Duration,
+        limit: u64,
+    ) -> Result<reqwest::Response, FetchError> {
+        let parsed = Url::parse(url).map_err(|_| FetchError::DisallowedUrl { url: redact(url) })?;
+        if !is_allowed_request_url(&parsed) {
+            return Err(FetchError::DisallowedUrl { url: redact(url) });
+        }
         RateLimiter::acquire(&self.rate_limiter).await;
         debug!(self.logger, "requesting: {}", redact(url));
         let response = self
@@ -439,6 +498,11 @@ impl XmlFetcher {
                 url: redact(url),
                 source,
             })?;
+        if !is_allowed_request_url(response.url()) {
+            return Err(FetchError::DisallowedUrl {
+                url: redact(response.url().as_str()),
+            });
+        }
         if !response.status().is_success() {
             return Err(FetchError::Status {
                 url: redact(url),
@@ -447,11 +511,11 @@ impl XmlFetcher {
         }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES)
+            .is_some_and(|length| length > limit)
         {
             return Err(FetchError::TooLarge {
                 url: redact(url),
-                limit: MAX_RESPONSE_BYTES,
+                limit,
             });
         }
         Ok(response)
@@ -475,6 +539,10 @@ impl XmlFetcher {
         url: &str,
         limit: u64,
     ) -> Result<(u16, String), FetchError> {
+        let parsed = Url::parse(url).map_err(|_| FetchError::DisallowedUrl { url: redact(url) })?;
+        if !is_allowed_request_url(&parsed) {
+            return Err(FetchError::DisallowedUrl { url: redact(url) });
+        }
         let response = self
             .history_client
             .get(url)
@@ -485,6 +553,11 @@ impl XmlFetcher {
                 url: redact(url),
                 source: source.into(),
             })?;
+        if !is_allowed_request_url(response.url()) {
+            return Err(FetchError::DisallowedUrl {
+                url: redact(response.url().as_str()),
+            });
+        }
         let status = response.status();
         if response
             .content_length()
@@ -510,14 +583,18 @@ impl XmlFetcher {
     }
 
     pub async fn fetch_xml(&self, url: &str) -> Result<String, FetchError> {
-        let response = self.get(url, REQUEST_TIMEOUT).await?;
+        self.fetch_xml_limited(url, MAX_RESPONSE_BYTES).await
+    }
+
+    pub async fn fetch_xml_limited(&self, url: &str, limit: u64) -> Result<String, FetchError> {
+        let response = self.get(url, REQUEST_TIMEOUT, limit).await?;
         let body = read_limited(
             response
                 .bytes_stream()
                 .map_err(std::io::Error::other)
                 .into_async_read()
                 .compat(),
-            MAX_RESPONSE_BYTES,
+            limit,
             url,
         )
         .await?;
@@ -525,7 +602,7 @@ impl XmlFetcher {
     }
 
     pub async fn fetch_xml_gzip(&self, url: &str) -> Result<String, FetchError> {
-        let response = self.get(url, DOWNLOAD_TIMEOUT).await?;
+        let response = self.get(url, DOWNLOAD_TIMEOUT, MAX_RESPONSE_BYTES).await?;
         // Count compressed bytes as they are read, then bound the output.
         let mut compressed_seen: u64 = 0;
         let compressed = response
@@ -678,6 +755,33 @@ mod tests {
             read_limited(decoder, 64 * 1024, "https://x.test/a").await,
             Err(FetchError::TooLarge { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn cross_host_and_non_https_redirects_are_refused() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/redirect", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        let limiter = Arc::new(Mutex::new(RateLimiter::new(5, Duration::from_secs(1))));
+        let fetcher = XmlFetcher::new(Logger::root(slog::Discard, o!()), "test", limiter).unwrap();
+        assert!(fetcher.fetch_history_xml(&url).await.is_err());
+        assert!(matches!(
+            fetcher
+                .fetch_history_xml("http://169.254.169.254/latest/meta-data/")
+                .await,
+            Err(FetchError::DisallowedUrl { .. })
+        ));
+        server.await.unwrap();
     }
 
     #[test]

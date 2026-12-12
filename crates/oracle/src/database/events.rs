@@ -114,6 +114,15 @@ impl From<sqlx::Error> for SettleStoreError {
 #[derive(Clone, Default)]
 pub(super) struct EventStore;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitEntriesOutcome {
+    Added,
+    AlreadySubmitted,
+    EventNotFound,
+    WrongCoordinator,
+    Closed,
+}
+
 impl EventStore {
     pub(super) async fn claim_auth_event(
         &self,
@@ -280,6 +289,49 @@ impl EventStore {
                 .push(line_from_row(row)?);
         }
         Ok(lines)
+    }
+
+    pub(super) async fn submit_event_entries(
+        &self,
+        conn: &mut SqliteConnection,
+        event_id: Uuid,
+        coordinator_pubkey: &str,
+        now: OffsetDateTime,
+        entries: &[Entry],
+    ) -> Result<SubmitEntriesOutcome, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT coordinator_pubkey, end_observation_date, total_allowed_entries,
+                    attestation, settled_without_entries_at
+             FROM events WHERE id = ?",
+        )
+        .bind(event_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(SubmitEntriesOutcome::EventNotFound);
+        };
+        let owner: String = row.try_get("coordinator_pubkey")?;
+        if owner != coordinator_pubkey {
+            return Ok(SubmitEntriesOutcome::WrongCoordinator);
+        }
+        let end_observation_date: i64 = row.try_get("end_observation_date")?;
+        let total_allowed_entries: i64 = row.try_get("total_allowed_entries")?;
+        let attestation: Option<Vec<u8>> = row.try_get("attestation")?;
+        let settled_without_entries_at: Option<i64> = row.try_get("settled_without_entries_at")?;
+        if attestation.is_some()
+            || settled_without_entries_at.is_some()
+            || now.unix_timestamp() >= end_observation_date
+        {
+            return Ok(SubmitEntriesOutcome::Closed);
+        }
+        if usize::try_from(total_allowed_entries).ok() != Some(entries.len()) {
+            return Ok(SubmitEntriesOutcome::Closed);
+        }
+        if self.add_event_entries(conn, event_id, entries).await? {
+            Ok(SubmitEntriesOutcome::Added)
+        } else {
+            Ok(SubmitEntriesOutcome::AlreadySubmitted)
+        }
     }
 
     pub(super) async fn add_event_entries(

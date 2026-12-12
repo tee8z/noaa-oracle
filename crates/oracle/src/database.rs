@@ -29,6 +29,7 @@ mod publication;
 #[cfg(test)]
 mod tests;
 
+pub use events::SubmitEntriesOutcome;
 pub use publication::DuePublication;
 
 use events::{EventInsert, EventStore, SettleStoreError};
@@ -229,6 +230,22 @@ impl Database {
         event_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<Line>>, sqlx::Error> {
         self.events.event_lines(self.db.readers(), event_ids).await
+    }
+
+    /// Stores a full set of entries after re-checking event ownership,
+    /// closure (`end_observation_date`, `attestation`, `settled_without_entries_at`),
+    /// entry count, and absence of existing entries atomically inside the write transaction.
+    #[sole_writer::write(conn)]
+    pub async fn submit_event_entries(
+        &self,
+        event_id: Uuid,
+        coordinator_pubkey: String,
+        entries: Vec<Entry>,
+        clock: crate::oracle::Clock,
+    ) -> Result<SubmitEntriesOutcome, WriteError> {
+        self.events
+            .submit_event_entries(conn, event_id, &coordinator_pubkey, (clock)(), &entries)
+            .await
     }
 
     /// Stores a full set of entries. Returns `false`, writing nothing, when
