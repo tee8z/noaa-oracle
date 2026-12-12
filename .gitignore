@@ -54,3 +54,8 @@ result
 result-*
 .direnv/
 
+# Fuzzing build outputs and local corpora/crash artifacts
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+

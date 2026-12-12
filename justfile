@@ -134,6 +134,21 @@ fmt:
 # Local gate: formatting, Clippy, tests, and unused dependencies
 check: fmt-check clippy test machete
 
+# Type-check all libFuzzer targets under fuzz/ (run inside `nix develop .#fuzz`)
+fuzz-check:
+    RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --bins
+
+# Run one libFuzzer target for `seconds` (run inside `nix develop .#fuzz`)
+fuzz target="shef_parse" seconds="30":
+    cargo fuzz run {{target}} -- -max_total_time={{seconds}}
+
+# Smoke-run every libFuzzer target for `seconds` each (run inside `nix develop .#fuzz`)
+fuzz-all seconds="10":
+    for target in $(cargo fuzz list); do \
+        echo "=== fuzzing $target ({{seconds}}s) ==="; \
+        cargo fuzz run "$target" -- -max_total_time={{seconds}}; \
+    done
+
 # =============================================================================
 # Running Services
 # =============================================================================

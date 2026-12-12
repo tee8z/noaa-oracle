@@ -1,0 +1,72 @@
+# Standalone libFuzzer workspace for noaa-oracle parsers, wire payloads,
+# filenames, calendars, telemetry, statements, Nostr records, and config.
+# Kept separate from the main workspace so normal builds and Cargo.lock stay
+# untouched. Build and run inside `nix develop .#fuzz` via `just fuzz-check` /
+# `just fuzz <target>` / `just fuzz-all`.
+[package]
+name = "noaa-oracle-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+daemon = { path = "../crates/daemon" }
+dlctix = "0.2.2"
+libfuzzer-sys = "0.4"
+noaa-oracle-core = { path = "../crates/core" }
+nostr = { version = "0.45", default-features = false, features = ["std"] }
+oracle = { path = "../crates/oracle" }
+serde_json = "1"
+time = "0.3"
+toml = "1.1"
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "shef_parse"
+path = "fuzz_targets/shef_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml_weather"
+path = "fuzz_targets/xml_weather.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_filename_and_calendar"
+path = "fuzz_targets/parquet_filename_and_calendar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "telemetry_and_request_context"
+path = "fuzz_targets/telemetry_and_request_context.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "statement_and_nostr"
+path = "fuzz_targets/statement_and_nostr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
