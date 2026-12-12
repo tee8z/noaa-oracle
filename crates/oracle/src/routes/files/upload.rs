@@ -101,7 +101,11 @@ async fn publish(directory: &FsPath, target: &FsPath, body: &[u8]) -> io::Result
     }
     .await;
     let _ = fs::remove_file(&temporary).await;
-    result
+    result?;
+    let target_dir = target.to_path_buf();
+    tokio::task::spawn_blocking(move || noaa_oracle_core::fs::sync_parent_dir(&target_dir))
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn reject(status: StatusCode, message: &str) -> Response {

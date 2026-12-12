@@ -21,11 +21,11 @@ use dlctix::{
 use nostr::{key::PublicKey as NostrPublicKey, nips::nip19::ToBech32};
 use pem_rfc7468::LineEnding;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::Path,
-};
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
+use std::io::Write;
+use std::{fs, io, path::Path};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -248,13 +248,7 @@ fn write_new_secret(secret: &SecretKey, path: &Path) -> Result<(), KeyError> {
         pem_rfc7468::encode_string(PEM_LABEL, LineEnding::LF, bytes.as_slice())
             .map_err(|error| create(io::Error::other(error)))?,
     );
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(create)?;
-    file.write_all(pem.as_bytes()).map_err(create)?;
-    file.sync_all().map_err(create)
+    noaa_oracle_core::fs::write_new_private_atomic(path, pem.as_bytes()).map_err(create)
 }
 
 #[cfg(unix)]
