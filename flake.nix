@@ -305,6 +305,20 @@
           SQLX_OFFLINE = "true";
         };
 
+        # Nightly toolchain + cargo-fuzz for libFuzzer targets under fuzz/.
+        fuzzShell = pkgs.mkShell {
+          buildInputs = rustShellInputs ++ [
+            (pkgs.rust-bin.selectLatestNightlyWith (toolchain:
+              toolchain.minimal.override { extensions = [ "llvm-tools-preview" ]; }
+            ))
+            pkgs.cargo-fuzz
+            pkgs.just
+          ];
+          shellHook = rustShellHook;
+          DUCKDB_LIB_DIR = "${duckdb-lib}/lib";
+          SQLX_OFFLINE = "true";
+        };
+
         devShell = pkgs.mkShell {
           buildInputs = rustShellInputs ++ [
             rustToolchain
@@ -395,6 +409,7 @@
 
         devShells.default = devShell;
         devShells.ci = ciShell;
+        devShells.fuzz = fuzzShell;
 
         checks = {
           inherit oracle daemon;
