@@ -47,10 +47,19 @@
 }
 
 .schema-loading {
+    display: none;
     padding: 1rem;
     align-items: center;
     color: var(--muted);
     font-size: 0.85rem;
+}
+
+.schema-loading.is-loading {
+    display: flex;
+}
+
+textarea.schema-content.is-loading {
+    display: none;
 }
 
 textarea.schema-content {

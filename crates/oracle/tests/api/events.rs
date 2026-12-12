@@ -647,7 +647,7 @@ async fn pages_allow_only_their_own_script_files() {
         (
             "/raw".to_string(),
             StatusCode::OK,
-            Some("'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/"),
+            Some("'wasm-unsafe-eval' blob:"),
         ),
     ] {
         let response = test_app
@@ -687,14 +687,19 @@ async fn pages_allow_only_their_own_script_files() {
         );
         match extra {
             Some(_) => {
-                // Only the pinned DuckDB worker/Wasm directory is remote. The
-                // DuckDB/Arrow module is bundled locally, so it needs no CDN exception.
-                assert!(
-                    policy
-                        .split(';')
-                        .any(|directive| directive.trim() == "worker-src blob:"),
-                    "{path}: {policy}"
-                );
+                // Worker and Wasm bytes are fetched over connect-src, SHA-256 verified, and
+                // instantiated from local blob: URLs; no remote CDN is allowed in script-src.
+                for directive in [
+                    "default-src 'self'",
+                    "style-src 'self'",
+                    "worker-src blob:",
+                    "connect-src 'self' blob: https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/ https://extensions.duckdb.org/v1.1.1/",
+                ] {
+                    assert!(
+                        policy.split(';').any(|found| found.trim() == directive),
+                        "{path}: missing {directive} in {policy}"
+                    );
+                }
                 assert!(!policy.contains("apache-arrow"), "{path}: {policy}");
                 assert!(!policy.contains("jsdelivr.net "), "{path}: {policy}");
                 assert!(!policy.contains("jsdelivr.net;"), "{path}: {policy}");

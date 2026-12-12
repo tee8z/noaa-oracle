@@ -80,7 +80,7 @@ pub fn raw_data_content(now: OffsetDateTime) -> Markup {
                                 span class="schema-title" { (title) }
                                 span id=(format!("{table}-status")) class="tag is-small ml-2" { "Empty" }
                             }
-                            div id=(format!("{table}-loading")) class="schema-loading" style="display: none;" {
+                            div id=(format!("{table}-loading")) class="schema-loading" {
                                 span class="loader mr-2" {}
                                 "Loading " (table) "…"
                             }

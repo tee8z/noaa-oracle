@@ -8,6 +8,44 @@ let duckdb = null;
 let rawDataBusy = false;
 let datasetUsable = true;
 
+// Pinned SHA-256 digests for `@duckdb/duckdb-wasm@1.29.0/dist/*` so compromised CDN responses
+// are rejected before any Worker script or WebAssembly binary executes.
+const DUCKDB_ASSET_SHA256 = {
+  "duckdb-browser-mvp.worker.js":
+    "f798d151c3db03d3f277f884acb882c7a324d5249ef540bdebb82d3cdafbbc37",
+  "duckdb-mvp.wasm":
+    "79c530032e746177e0406f3f1c4fa9f69fd7437e17a18587b1f8ab38dc5132ea",
+  "duckdb-browser-eh.worker.js":
+    "260b4773d2d78e5ab1106bc163ffd5b0b6eaeddedacf23190e9cafc9cc010d3d",
+  "duckdb-eh.wasm":
+    "00d45e5e074b7f7e17e45daabacb0fb67248eac8bd638a72cd1b42dad23788e4",
+  "duckdb-browser-coi.worker.js":
+    "aa373a59e7d8f7e28f3271ac068686ce24cc3ea81e653b0c2d49858ac236b837",
+  "duckdb-browser-coi.pthread.worker.js":
+    "ab8b55bbbfde2bdabdd1d26700f131fe97d5c7da79c65c43a3f7d3b0e28a9d2a",
+  "duckdb-coi.wasm":
+    "adf1253b78aa22be5df12e41b2d7770ed9a27c623d7d75d4ea4d68a55a53b847",
+};
+
+async function fetchVerifiedBlobUrl(url, mimeType) {
+  const filename = new URL(url).pathname.split("/").pop();
+  const expected = DUCKDB_ASSET_SHA256[filename];
+  if (!expected) {
+    throw new Error(`Unexpected DuckDB asset: ${filename}`);
+  }
+  const response = await fetch(url, { mode: "cors", credentials: "omit" });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch ${filename}: HTTP ${response.status}`);
+  }
+  const bytes = await response.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const actual = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (actual !== expected) {
+    throw new Error(`Integrity check failed for ${filename}`);
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+}
+
 async function initRawDataPage() {
   // Only run on the raw data page, once per visit.
   const page = document.getElementById("raw-data");
@@ -24,21 +62,31 @@ async function initRawDataPage() {
     return;
   }
 
-  // Setup duckdb
+  // Setup duckdb using SHA-256 verified worker and WebAssembly blobs.
   const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
   const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
-
-  const worker_url = URL.createObjectURL(
-    new Blob([`importScripts("${bundle.mainWorker}");`], {
-      type: "text/javascript",
-    }),
-  );
-
-  const worker = new Worker(worker_url);
-  const logger = new duckdb.ConsoleLogger();
-  db = new duckdb.AsyncDuckDB(logger, worker);
-  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-  URL.revokeObjectURL(worker_url);
+  let worker_url = null;
+  let wasm_url = null;
+  let pthread_url = null;
+  try {
+    worker_url = await fetchVerifiedBlobUrl(bundle.mainWorker, "text/javascript");
+    wasm_url = await fetchVerifiedBlobUrl(bundle.mainModule, "application/wasm");
+    if (bundle.pthreadWorker) {
+      pthread_url = await fetchVerifiedBlobUrl(bundle.pthreadWorker, "text/javascript");
+    }
+    const worker = new Worker(worker_url);
+    const logger = new duckdb.ConsoleLogger();
+    db = new duckdb.AsyncDuckDB(logger, worker);
+    await db.instantiate(wasm_url, pthread_url);
+  } catch (error) {
+    console.error("DuckDB integrity or startup failed:", error);
+    setStatus("DuckDB could not be verified, so queries are unavailable.");
+    return;
+  } finally {
+    if (worker_url) URL.revokeObjectURL(worker_url);
+    if (wasm_url) URL.revokeObjectURL(wasm_url);
+    if (pthread_url) URL.revokeObjectURL(pthread_url);
+  }
 
   // Wire up buttons
   const submitButton = document.getElementById("submit");
@@ -238,14 +286,18 @@ function showSchemaLoading(tableName, show) {
   const loadingDiv = document.getElementById(`${tableName}-loading`);
   const schemaTextarea = document.getElementById(`${tableName}-schema`);
   if (loadingDiv) {
-    loadingDiv.style.display = show ? "flex" : "none";
+    if (show) {
+      loadingDiv.classList.add("is-loading");
+    } else {
+      loadingDiv.classList.remove("is-loading");
+    }
   }
   if (schemaTextarea) {
     // Hide schema while loading, show when done
     if (show) {
-      schemaTextarea.style.display = "none";
+      schemaTextarea.classList.add("is-loading");
     } else {
-      schemaTextarea.style.display = "block";
+      schemaTextarea.classList.remove("is-loading");
     }
   }
 
@@ -382,7 +434,7 @@ function downloadCsv() {
     "download",
     `query_result_${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.csv`,
   );
-  link.style.visibility = "hidden";
+  link.hidden = true;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

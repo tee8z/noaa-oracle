@@ -1237,6 +1237,17 @@ struct NostrStart {
 }
 
 pub fn app(app_state: Arc<AppState>) -> Router {
+    build_app(app_state, true, true)
+}
+
+/// Private operator listener router merged into `metrics::router`.
+/// Omits permissive public CORS (`Access-Control-Allow-Origin: *`) and `/raw` so arbitrary web
+/// origins cannot read operator-only views or trigger heavy operator-only DuckDB queries.
+pub(crate) fn operator_app(app_state: Arc<AppState>) -> Router {
+    build_app(app_state, false, false)
+}
+
+fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool) -> Router {
     let api_docs = ApiDoc::openapi();
     let cors = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -1251,15 +1262,17 @@ pub fn app(app_state: Arc<AppState>) -> Router {
     let request_settings = app_state.request_settings.clone();
 
     // Pages and the fragments htmx swaps into them.
-    let ui = Router::new()
+    let mut ui = Router::new()
         .route("/", get(dashboard_handler))
         .route("/events", get(events_handler))
         .route("/events/{event_id}", get(event_detail_handler))
-        .route("/raw", get(raw_data_handler))
         .route("/fragments/weather", get(weather_handler))
         .route("/fragments/forecast/{station_id}", get(forecast_handler))
-        .route("/fragments/station/{station_id}", get(station_handler))
-        .layer(middleware::from_fn(content_security_policy));
+        .route("/fragments/station/{station_id}", get(station_handler));
+    if include_raw_data {
+        ui = ui.route("/raw", get(raw_data_handler));
+    }
+    let ui = ui.layer(middleware::from_fn(content_security_policy));
 
     // Admission bounds archive enumeration and waiting query work before a
     // handler touches caches or files. The ETL has a separate reserved slot.
@@ -1312,7 +1325,7 @@ pub fn app(app_state: Arc<AppState>) -> Router {
             )
         }));
 
-    Router::new()
+    let mut router = Router::new()
         .merge(weather_routes)
         .merge(heavy_routes)
         .route("/assets/{file}", get(serve_asset))
@@ -1345,8 +1358,11 @@ pub fn app(app_state: Arc<AppState>) -> Router {
         )
         .with_state(app_state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .merge(docs_router(api_docs))
-        .layer(cors)
+        .merge(docs_router(api_docs));
+    if allow_cors {
+        router = router.layer(cors);
+    }
+    router
         // Pages, fragments and JSON shrink about twentyfold; the weather
         // list is 160 KB of repetitive HTML. Assets arrive gzipped already
         // and are passed through, and Parquet files are compressed inside.
