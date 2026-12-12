@@ -641,4 +641,69 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pick_captain_serialization_compass_par_and_asymmetric_showdown_bullseye() {
+        // Pick.captain omits false on wire and preserves true.
+        let normal = Pick {
+            target: "KDEN".into(),
+            metric: "temp_high".into(),
+            prediction: ValueOptions::Par,
+            captain: false,
+        };
+        let captain = Pick {
+            captain: true,
+            ..normal.clone()
+        };
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        let captain_json = serde_json::to_string(&captain).unwrap();
+        assert!(!normal_json.contains("captain"));
+        assert!(captain_json.contains("\"captain\":true"));
+
+        // Compass Par compares angular difference (observed - baseline), not their sum.
+        assert_eq!(
+            points(
+                &ValueOptions::Par,
+                ParRule::Compass(15.0),
+                &reading(90.0, 90.0)
+            ),
+            PAR_POINTS
+        );
+
+        // Asymmetric band tests midpoint (lower + upper) / 2 and half-width scaling on Par.
+        let band = Band {
+            lower: 2.0,
+            upper: 6.0,
+        };
+        // Exact midpoint miss = 4.0 -> closeness 1.0 -> 150 tenths.
+        assert_eq!(
+            showdown_points(&ValueOptions::Par, band, &reading(10.0, 14.0), false),
+            150
+        );
+        // Halfway between midpoint (4.0) and upper cut (6.0), miss = 5.0 -> closeness 0.5 -> 125 tenths.
+        assert_eq!(
+            showdown_points(&ValueOptions::Par, band, &reading(10.0, 15.0), false),
+            125
+        );
+        // Over/Under divide margin past cut by half-width (2.0), not multiply:
+        // miss = 8.0 -> (8 - 6) / 2 * 12.5 = 12.5 -> 113 tenths (vs * 2 -> 150).
+        assert_eq!(
+            showdown_points(&ValueOptions::Over, band, &reading(10.0, 18.0), false),
+            113
+        );
+        // miss = 0.0 -> (2 - 0) / 2 * 12.5 = 12.5 -> 113 tenths (vs * 2 -> 150).
+        assert_eq!(
+            showdown_points(&ValueOptions::Under, band, &reading(10.0, 10.0), false),
+            113
+        );
+        // Non-finite baseline or observed individually yields 0 (kills || -> &&).
+        assert_eq!(
+            showdown_points(&ValueOptions::Par, band, &reading(f64::NAN, 14.0), false),
+            0
+        );
+        assert_eq!(
+            showdown_points(&ValueOptions::Par, band, &reading(10.0, f64::NAN), false),
+            0
+        );
+    }
 }

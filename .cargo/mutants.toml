@@ -1,0 +1,32 @@
+# Workspace-wide cargo-mutants configuration for noaa-oracle.
+# Run scoped campaigns on lab-builder via lab-job + lab-gate:
+#   just mutants -p oracle -f crates/oracle/src/scoring.rs
+#   just mutants-diff
+
+# Skip thin binary entrypoints, tests, and standalone fuzz targets.
+exclude_globs = [
+    "crates/*/src/main.rs",
+    "crates/*/src/bin/**",
+    "crates/*/tests/**",
+    "fuzz/**",
+]
+
+# Skip Debug/Display formatting impls that rarely hold logic bugs.
+exclude_re = [
+    "impl.*Debug for",
+    "impl.*Display for",
+    "fn fmt\\(",
+]
+
+# Bound individual mutant test runs cleanly so infinite loops fail fast.
+timeout_multiplier = 3.0
+minimum_test_timeout = 20
+
+# Keep workspace Cargo.lock pinned during mutation builds.
+additional_cargo_args = ["--locked"]
+
+# Documented equivalent mutants from Phase 4 Tier-1 audit:
+# - crates/oracle/src/lines.rs (fit, `distinct[..distinct.len() - 1]` - -> /):
+#   equivalent because `around()` clamps the search upper bound to `cuts.len() == distinct.len() - 1`.
+# - crates/oracle/src/lines.rs (fit, `below.partition_point(... < target * n)` < -> <=):
+#   equivalent because `NEIGHBOURS = 3` explores +/-3 cuts around `i`, covering any +1 index shift.
