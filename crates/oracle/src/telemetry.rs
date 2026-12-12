@@ -334,6 +334,9 @@ impl Limits {
 
     /// How many of `wanted` events from `sid` may be logged at `now`.
     pub fn admit(&self, sid: &str, wanted: usize, now: Instant) -> usize {
+        if wanted == 0 {
+            return 0;
+        }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
         let rate = f64::from(GLOBAL_EVENTS_PER_SECOND);
@@ -341,6 +344,10 @@ impl Limits {
         state.tokens = (state.tokens + elapsed * rate).min(rate);
         state.refilled = now;
 
+        let tokens = state.tokens.floor() as usize;
+        if tokens == 0 {
+            return 0;
+        }
         if !state.sessions.contains_key(sid) && state.sessions.len() >= MAX_SESSIONS {
             state
                 .sessions
@@ -354,7 +361,7 @@ impl Limits {
             *session = (now, 0);
         }
         let session_left = SESSION_EVENTS_PER_HOUR.saturating_sub(session.1) as usize;
-        let admitted = wanted.min(session_left).min(state.tokens.floor() as usize);
+        let admitted = wanted.min(session_left).min(tokens);
         session.1 += admitted as u32;
         state.tokens -= admitted as f64;
         admitted

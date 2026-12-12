@@ -97,6 +97,32 @@ async fn the_private_router_serves_every_metric_family() {
         metric(&text, "oracle_latest_observation_timestamp_seconds"),
         datetime!(2030-01-01 00:00 UTC).unix_timestamp()
     );
+    // Private operator router must NOT emit permissive CORS headers and must not serve /raw.
+    for path in ["/", "/metrics", "/events"] {
+        let cors_check = router
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cors_check.status(), StatusCode::OK, "{path}");
+        assert!(
+            !cors_check
+                .headers()
+                .contains_key("access-control-allow-origin"),
+            "private operator router must not emit ACAO on {path}"
+        );
+    }
+    let raw_on_operator = router
+        .clone()
+        .oneshot(Request::get("/raw").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(raw_on_operator.status(), StatusCode::NOT_FOUND);
     for state in ["live", "running", "completed", "signed", "unlisted"] {
         assert_eq!(
             metric(&text, &format!(r#"oracle_events{{state="{state}"}}"#)),

@@ -19,6 +19,11 @@ function element(tag, id = "", attributes = {}) {
     classList: {
       add: (...names) => names.forEach(name => classes.add(name)),
       remove: (...names) => names.forEach(name => classes.delete(name)),
+      toggle: (name, force) => {
+        const shouldAdd = force === undefined ? !classes.has(name) : Boolean(force);
+        if (shouldAdd) classes.add(name); else classes.delete(name);
+        return shouldAdd;
+      },
       contains: name => classes.has(name),
     },
     hasAttribute(name) { return Object.hasOwn(this.attributes, name); },
@@ -178,7 +183,8 @@ test("an empty replacement clears prior tables, query rows, schemas, and CSV", a
   for (const table of ["observations", "forecasts"]) {
     assert.equal(h.get(`${table}-schema`).value, "");
     assert.equal(h.get(`${table}-status`).textContent, "Empty");
-    assert.equal(h.get(`${table}-loading`).style.display, "none");
+    assert.equal(h.get(`${table}-loading`).classList.contains("is-loading"), false);
+    assert.equal(h.get(`${table}-schema`).classList.contains("is-loading"), false);
   }
   assert.match(h.get("raw-data-status").textContent, /No files match/);
   // A new query cannot quietly recover rows from the previous date window.

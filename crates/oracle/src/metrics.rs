@@ -600,7 +600,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
         .with_state(state.clone())
-        .merge(crate::startup::app(state))
+        .merge(crate::startup::operator_app(state))
         .layer(axum::Extension(crate::routes::ui::OperatorView))
 }
 

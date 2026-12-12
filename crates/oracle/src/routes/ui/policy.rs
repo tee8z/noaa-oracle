@@ -31,12 +31,16 @@ pub const DOCS_POLICY: &str = "script-src 'self'; default-src 'self'; \
      worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
      form-action 'self'";
 
-/// The raw data page imports its pinned DuckDB/Arrow module from this site.
-/// DuckDB still loads its pinned worker script and WebAssembly from jsDelivr.
-/// It starts that worker from a `blob:` URL containing importScripts, so this
-/// page does not require Trusted Types.
-pub const RAW_DATA_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval' \
-     https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/; \
+/// The raw data page imports its pinned DuckDB/Arrow module from this site,
+/// fetches the pinned DuckDB worker and WebAssembly binary over HTTPS from jsDelivr,
+/// verifies their pinned SHA-256 digests via SubtleCrypto, and instantiates them from
+/// local `blob:` URLs so unverified third-party code never runs and `connect-src` stays
+/// restricted to this origin, the pinned package directory, and DuckDB's pinned v1.1.1
+/// signed extension directory (for `parquet.duckdb_extension.wasm`).
+pub const RAW_DATA_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval' blob:; \
+     default-src 'self'; style-src 'self'; img-src 'self' data:; \
+     connect-src 'self' blob: https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/ \
+     https://extensions.duckdb.org/v1.1.1/; \
      worker-src blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
      form-action 'self'";
 
