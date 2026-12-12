@@ -95,10 +95,22 @@ pub struct Signed {
     pub body: Bytes,
 }
 
-impl FromRequest<Arc<AppState>> for Signed {
-    type Rejection = AuthError;
+/// A verified request whose signer is authorized for [`Role::Coordinator`].
+/// Role enforcement runs before reading the request body or claiming replay state.
+#[derive(Debug)]
+pub struct SignedCoordinator(pub Signed);
 
-    async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, AuthError> {
+/// A verified request whose signer is authorized for [`Role::Uploader`].
+/// Role enforcement runs before reading the request body or claiming replay state.
+#[derive(Debug)]
+pub struct SignedUploader(pub Signed);
+
+impl Signed {
+    async fn extract_for(
+        request: Request,
+        state: &Arc<AppState>,
+        required_role: Option<Role>,
+    ) -> Result<Self, AuthError> {
         let policy = &state.auth;
         let header = request
             .headers()
@@ -140,8 +152,13 @@ impl FromRequest<Arc<AppState>> for Signed {
             return Err(AuthError::Mismatch);
         }
         event.verify().map_err(|_| AuthError::BadSignature)?;
-        if !policy.is_known(&event.pubkey) {
-            return Err(AuthError::NotAllowed);
+        match required_role {
+            Some(role) => policy.require(role, &event.pubkey)?,
+            None => {
+                if !policy.is_known(&event.pubkey) {
+                    return Err(AuthError::NotAllowed);
+                }
+            }
         }
 
         let body = Bytes::from_request(request, state)
@@ -179,6 +196,34 @@ impl FromRequest<Arc<AppState>> for Signed {
             pubkey: event.pubkey,
             body,
         })
+    }
+}
+
+impl FromRequest<Arc<AppState>> for Signed {
+    type Rejection = AuthError;
+
+    async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, AuthError> {
+        Self::extract_for(request, state, None).await
+    }
+}
+
+impl FromRequest<Arc<AppState>> for SignedCoordinator {
+    type Rejection = AuthError;
+
+    async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, AuthError> {
+        Signed::extract_for(request, state, Some(Role::Coordinator))
+            .await
+            .map(Self)
+    }
+}
+
+impl FromRequest<Arc<AppState>> for SignedUploader {
+    type Rejection = AuthError;
+
+    async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, AuthError> {
+        Signed::extract_for(request, state, Some(Role::Uploader))
+            .await
+            .map(Self)
     }
 }
 

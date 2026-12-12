@@ -1363,7 +1363,8 @@ impl WeatherAccess {
                 FROM classified ORDER BY station_id, generated_at::TIMESTAMPTZ"
             )
         });
-        self.query_with_connection(query_sql, move |connection, batches| {
+        let isolated = is_long_observation_span(req);
+        self.query_with_connection_mode(query_sql, isolated, move |connection, batches| {
             if let Some(coverage) = coverage {
                 decode_quality(batches)?.settleable()?;
                 coverage.verify(connection, &file_paths)?;
@@ -1392,11 +1393,12 @@ impl WeatherAccess {
         }
     }
 
-    /// The ETL owns one query slot that public traffic cannot consume. Both
-    /// handles share the database, its memory limit, and immutable file cache.
+    /// The ETL owns one query slot and an isolated in-memory DuckDB instance
+    /// that public traffic cannot consume or stall.
     pub fn settlement_access(&self) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(1)),
+            database: Arc::new(Mutex::new(None)),
             ..self.clone()
         }
     }
@@ -1523,11 +1525,24 @@ impl WeatherAccess {
         sql: String,
         decode: impl FnOnce(&Connection, &[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
     ) -> Result<Vec<T>, Error> {
+        self.query_with_connection_mode(sql, false, decode).await
+    }
+
+    async fn query_with_connection_mode<T: Send + 'static>(
+        &self,
+        sql: String,
+        isolated: bool,
+        decode: impl FnOnce(&Connection, &[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
+    ) -> Result<Vec<T>, Error> {
         let slot = self.slot().await?;
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let connection = clone_query_connection(&database)?;
+            let connection = if isolated {
+                open_long_read_connection()?
+            } else {
+                clone_query_connection(&database)?
+            };
             let batches = Batches::stream(&connection, &sql)?.collect::<Result<Vec<_>, _>>()?;
             decode(&connection, &batches)
         })
@@ -1590,6 +1605,12 @@ impl Iterator for Batches<'_> {
             .map_err(Error::from)
             .transpose()
     }
+}
+
+/// Observation windows longer than a week run in an isolated long-read DuckDB
+/// database (`LONG_READ_MEMORY_LIMIT`) so they cannot exhaust the shared query pool.
+fn is_long_observation_span(req: &ObservationRequest) -> bool {
+    matches!((req.start, req.end), (Some(start), Some(end)) if end - start > Duration::days(7))
 }
 
 /// The in-memory database queries share.
@@ -1977,8 +1998,15 @@ impl WeatherData for WeatherAccess {
         );
 
         let unit = req.temperature_unit;
-        self.query(query_sql, move |batches| decode_daily(batches, &unit))
-            .await
+        let isolated = is_long_observation_span(req);
+        self.query_streaming(query_sql, isolated, move |_, batches| {
+            let mut values = Vec::new();
+            for batch in batches {
+                values.extend(decode_daily(std::slice::from_ref(&batch?), &unit)?);
+            }
+            Ok(values)
+        })
+        .await
     }
 
     async fn stations(&self) -> Result<Vec<Station>, Error> {

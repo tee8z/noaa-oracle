@@ -1288,6 +1288,7 @@ fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool)
             get(crate::routes::stations::observation_quality),
         )
         .route("/stations/daily-observations", get(daily_observations))
+        .route("/files", get(files))
         .layer(middleware::from_fn(move |request, next| {
             admit_weather_request(
                 public_queries.clone(),
@@ -1338,7 +1339,6 @@ fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool)
             post(telemetry::telemetry.layer(DefaultBodyLimit::max(telemetry::MAX_BODY_BYTES))),
         )
         // API routes
-        .route("/files", get(files))
         .route(
             "/file/{file_name}",
             get(download).post(upload.layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))),
@@ -1898,10 +1898,12 @@ fn spawn_nostr_publisher(state: &Arc<AppState>, start: NostrStart) {
                     let pass = tokio::select! {
                         biased;
                         () = stopping.cancelled() => break,
-                        pass = publisher.run_pass() => pass,
+                        pass = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                            publisher.run_pass()
+                        )) => pass,
                     };
                     match pass {
-                        Ok(summary) => {
+                        Ok(Ok(summary)) => {
                             state.metrics.nostr_pass(summary.published, summary.failed);
                             if summary.rows >= PASS_ROWS {
                                 NOSTR_PASS_SPACING
@@ -1909,8 +1911,12 @@ fn spawn_nostr_publisher(state: &Arc<AppState>, start: NostrStart) {
                                 NOSTR_IDLE
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             warn!("nostr: publishing pass failed: {e}");
+                            NOSTR_IDLE
+                        }
+                        Err(_) => {
+                            error!("nostr: publishing pass panicked; continuing");
                             NOSTR_IDLE
                         }
                     }

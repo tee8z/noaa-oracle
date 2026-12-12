@@ -24,7 +24,7 @@ on:
 
 # Releases run one at a time; on a branch a newer push replaces a warm pass.
 concurrency:
-  group: ${{ github.ref_type == 'tag' && 'release' || format('release-{0}', github.ref) }}
+  group: ${{ (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || format('release-{0}', github.ref) }}
   cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name == 'push' }}
 
 permissions:
@@ -46,9 +46,10 @@ jobs:
       build_images: ${{ steps.get_version.outputs.build_images }}
       warm: ${{ steps.get_version.outputs.warm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Get version from tag or input
         id: get_version
@@ -82,6 +83,13 @@ jobs:
             exit 1
           }
           [[ "$DRY_RUN" = true || "$DRY_RUN" = false ]] || exit 1
+          if [ "$RELEASE_EVENT" = "workflow_dispatch" ] && [ "$DRY_RUN" = "false" ]; then
+            TAG_SHA=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}" 2>/dev/null || true)
+            if [ -z "$TAG_SHA" ] || [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "Non-dry-run workflow_dispatch requires refs/tags/v${VERSION} to exist and point to ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+          fi
           {
             echo "version=$VERSION"
             echo "version_name=v$VERSION"
@@ -99,7 +107,7 @@ jobs:
     needs: prepare-release
     if: needs.prepare-release.outputs.warm != 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -130,7 +138,7 @@ jobs:
             system: aarch64-linux
             image_arch: arm64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -146,7 +154,7 @@ jobs:
         run: |
           echo "channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
@@ -155,7 +163,7 @@ jobs:
       # Compiled dependencies come from the cache that pushes to master write;
       # only those runs save it, so a pull request can't change what a
       # release links. The workspace's own crates always compile.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-${{ matrix.target }}
           save-if: ${{ needs.prepare-release.outputs.warm == 'true' }}
@@ -200,7 +208,7 @@ jobs:
         run: bash .github/scripts/package-release.sh "$VERSION" "$ARCH" "target/$TARGET/release" "$RUNNER_TEMP/duckdb"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.arch }}-linux
           path: release/*
@@ -218,7 +226,7 @@ jobs:
 
       - name: Upload the image files
         if: needs.prepare-release.outputs.build_images == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: image-${{ matrix.image_arch }}
           path: image-files/*
@@ -235,29 +243,35 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: artifacts
 
-      - name: Display structure of downloaded files
-        run: ls -R artifacts
+      - name: Generate SHA256SUMS
+        run: |
+          mkdir -p release-files
+          find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release-files/ \;
+          (cd release-files && LC_ALL=C sha256sum -- *.zip *.tar.gz > SHA256SUMS)
+          cat release-files/SHA256SUMS
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          tag_name: ${{ needs.prepare-release.outputs.version_name }}
           name: Release ${{ needs.prepare-release.outputs.version_name }}
           draft: false
           prerelease: false
           generate_release_notes: true
           files: |
-            artifacts/**/*.zip
-            artifacts/**/*.tar.gz
+            release-files/*.zip
+            release-files/*.tar.gz
+            release-files/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -277,11 +291,11 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: image-${{ matrix.arch }}
           path: image-files
@@ -298,12 +312,12 @@ jobs:
           echo 'UI assets are embedded in bin/oracle.' > image/share/noaa-oracle/static/.embedded
           ls -lR image
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         if: matrix.arch != 'amd64'
         with:
           platforms: ${{ matrix.arch }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build images
         env:
@@ -332,25 +346,38 @@ jobs:
 
       - name: Log in to GHCR
         if: needs.prepare-release.outputs.dry_run != 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push images
+      - name: Push images and record immutable digests
         if: needs.prepare-release.outputs.dry_run != 'true'
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
           REPO_LOWER="${GITHUB_REPOSITORY,,}"
+          mkdir -p digests
           for image in oracle daemon; do
             docker push "ghcr.io/$REPO_LOWER/$image:$VERSION-$ARCH"
             docker push "ghcr.io/$REPO_LOWER/$image:latest-$ARCH"
+            digest=$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "ghcr.io/$REPO_LOWER/$image:$VERSION-$ARCH" | grep "^ghcr.io/$REPO_LOWER/$image@sha256:" | head -n1 | cut -d@ -f2)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "missing digest for $image ($ARCH)" >&2; exit 1; }
+            echo "$digest" > "digests/${image}-${ARCH}.digest"
           done
 
-  # Create multi-arch Docker manifests
+      - name: Upload image digests
+        if: needs.prepare-release.outputs.dry_run != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: digests/*.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  # Create multi-arch Docker manifests from immutable per-arch digests
   create-docker-manifest:
     name: Create Docker Manifest
     runs-on: ubuntu-latest
@@ -363,30 +390,38 @@ jobs:
       matrix:
         image: [oracle, daemon]
     steps:
+      - name: Download image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-digests-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create and push multi-arch manifest
+      - name: Create and push multi-arch manifest by digest
         env:
           VERSION: ${{ needs.prepare-release.outputs.version }}
           IMAGE_NAME: ${{ matrix.image }}
         run: |
           REPO_LOWER="${GITHUB_REPOSITORY,,}"
           IMAGE="ghcr.io/${REPO_LOWER}/${IMAGE_NAME}"
+          AMD64_DIGEST=$(tr -d '\r\n' < "digests/${IMAGE_NAME}-amd64.digest")
+          ARM64_DIGEST=$(tr -d '\r\n' < "digests/${IMAGE_NAME}-arm64.digest")
+          [[ "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          [[ "$ARM64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
 
-          # Create and push multi-arch manifests
-          docker manifest create "${IMAGE}:${VERSION}" \
-            "${IMAGE}:${VERSION}-amd64" \
-            "${IMAGE}:${VERSION}-arm64"
-          docker manifest push "${IMAGE}:${VERSION}"
-
-          docker manifest create "${IMAGE}:latest" \
-            "${IMAGE}:latest-amd64" \
-            "${IMAGE}:latest-arm64"
-          docker manifest push "${IMAGE}:latest"
+          docker buildx imagetools create \
+            -t "${IMAGE}:${VERSION}" \
+            -t "${IMAGE}:latest" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
 
           echo "Pushed multi-arch image: ${IMAGE}:${VERSION}"

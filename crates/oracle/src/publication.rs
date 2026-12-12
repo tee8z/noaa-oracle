@@ -264,28 +264,47 @@ impl Record {
     /// point of the winners' message under `P` and `R`, as the oracle checks
     /// when it attests. Returns the attested outcome's index.
     pub fn verify(&self) -> Result<Option<usize>, RecordError> {
+        let Outcomes::Ranking { entries, places } = self.outcomes;
+        if !(2..=crate::events::MAX_ENTRIES).contains(&entries)
+            || places == 0
+            || places > crate::events::MAX_PLACES
+            || places >= entries
+            || scoring::outcome_count(entries, places)
+                .is_none_or(|count| count > crate::events::MAX_OUTCOMES)
+        {
+            return Err(RecordError::Content(
+                "outcomes exceed protocol bounds".into(),
+            ));
+        }
         if let Some(signed) = &self.statement {
             let key = SecpPublicKey::from_slice(&self.oracle_pubkey.serialize())
                 .map_err(|_| RecordError::Statement)?;
             signed
                 .verify(&key.x_only_public_key().0)
                 .map_err(|_| RecordError::Statement)?;
+            let crate::statement::Outcomes::Ranking(ranking) = &signed.statement.outcomes;
             if signed.statement.event_id != self.event_id
                 || signed.statement.nonce_point != self.nonce_point
+                || signed.statement.signing_date != self.signing_date
+                || Some(signed.statement.expiry) != self.expiry
+                || ranking.entry_ids.len() != entries
+                || ranking.number_of_places_win as usize != places
             {
                 return Err(RecordError::StatementMismatch);
             }
         }
         let Some(attestation) = self.attestation else {
+            if self.outcome_index.is_some() || self.winners.is_some() {
+                return Err(RecordError::Attestation);
+            }
             return Ok(None);
         };
         let (Some(index), Some(winners)) = (self.outcome_index, &self.winners) else {
             return Err(RecordError::Attestation);
         };
-        let Outcomes::Ranking { entries, places } = self.outcomes;
-        if scoring::ranking_outcomes(entries, places).get(index) != Some(winners) {
-            return Err(RecordError::Attestation);
-        }
+        // Verify the cryptographic attestation equation before generating the full
+        // outcome permutation list so an unauthenticated forged event cannot cause
+        // unnecessary allocation or CPU work.
         let locking_point = attestation_locking_point(
             self.oracle_pubkey,
             self.nonce_point,
@@ -295,6 +314,25 @@ impl Record {
             || attestation.base_point_mul() != locking_point
         {
             return Err(RecordError::Attestation);
+        }
+        let all_outcomes = scoring::ranking_outcomes(entries, places);
+        if all_outcomes.get(index) != Some(winners) {
+            return Err(RecordError::Attestation);
+        }
+        if self.statement.is_some() {
+            let mut digest = Sha256::new();
+            for outcome in &all_outcomes {
+                let point = attestation_locking_point(
+                    self.oracle_pubkey,
+                    self.nonce_point,
+                    scoring::outcome_message(outcome),
+                );
+                digest.update(point.serialize());
+            }
+            let expected: [u8; 32] = digest.finalize().into();
+            if self.locking_points_sha256 != expected.to_lower_hex_string() {
+                return Err(RecordError::StatementMismatch);
+            }
         }
         Ok(Some(index))
     }
@@ -503,18 +541,25 @@ impl<T: Transport, R: Records> Publisher<T, R> {
                 (relay, items, ready, results)
             }
         });
-        for (relay, items, ready, results) in futures::future::join_all(sends).await {
+        let completed = futures::future::join_all(sends).await;
+        // Capture a fresh timestamp after network I/O so slow relay passes do
+        // not produce already-expired retry backoff deadlines.
+        let recorded_at = self.now();
+        for (relay, items, ready, results) in completed {
             for (event_id, stages) in items {
                 let outcome = match built.get(&event_id) {
-                    Some(Err(error)) => Err(format!("cannot build the event: {error}")),
+                    Some(Err(error)) => Some(Err(format!("cannot build the event: {error}"))),
                     _ => match &results {
-                        Err(error) => Err(error.clone()),
+                        Err(error) => Some(Err(error.clone())),
                         Ok(results) => ready
                             .iter()
                             .position(|(id, _)| *id == event_id)
-                            .and_then(|position| results.get(position).cloned())
-                            .unwrap_or_else(|| Err("no reply from the relay".to_owned())),
+                            .and_then(|position| results.get(position).cloned()),
                     },
+                };
+                let Some(outcome) = outcome else {
+                    // Connection dropped before this event was sent; leave it for the next pass.
+                    continue;
                 };
                 let recorded = match outcome {
                     Ok(()) => {
@@ -529,7 +574,7 @@ impl<T: Transport, R: Records> Publisher<T, R> {
                                 stages,
                                 event.id.to_hex(),
                                 i64::try_from(event.created_at.as_secs()).unwrap_or(i64::MAX),
-                                now,
+                                recorded_at,
                             )
                             .await
                     }
@@ -537,7 +582,7 @@ impl<T: Transport, R: Records> Publisher<T, R> {
                         summary.failed += 1;
                         warn!("nostr: event {event_id} not published to {relay}: {error}");
                         self.database
-                            .publication_failed(event_id, relay.clone(), stages, error, now)
+                            .publication_failed(event_id, relay.clone(), stages, error, recorded_at)
                             .await
                     }
                 };

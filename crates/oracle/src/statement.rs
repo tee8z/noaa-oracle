@@ -141,6 +141,9 @@ pub enum StatementError {
 impl Statement {
     /// The statement for `event`, once every entry has been submitted.
     pub fn for_event(event: &Event) -> Option<Self> {
+        if event.settled_without_entries_at.is_some() {
+            return None;
+        }
         let count = |value: i64| u32::try_from(value).ok();
         if event.entry_ids.len() != usize::try_from(event.total_allowed_entries).ok()? {
             return None;
@@ -207,9 +210,9 @@ impl Statement {
             .collect()
     }
 
-    /// The bytes the digest commits to: the core, then each part's kind and fields. See
-    /// `docs/attestation.md`.
-    pub fn message(&self) -> Vec<u8> {
+    /// Checks that every variable-length string and list fits in the binary
+    /// `u16` wire framing without panicking.
+    pub fn try_message(&self) -> Result<Vec<u8>, StatementError> {
         let mut message = Vec::with_capacity(256);
         message.extend_from_slice(self.event_id.as_bytes());
         message.extend_from_slice(&self.signing_date.to_be_bytes());
@@ -217,9 +220,9 @@ impl Statement {
         message.extend_from_slice(&self.nonce_point.serialize());
         match &self.outcomes {
             Outcomes::Ranking(ranking) => {
-                put_string(&mut message, "ranking");
+                try_put_string(&mut message, "ranking")?;
                 message.extend_from_slice(&ranking.number_of_places_win.to_be_bytes());
-                put_count(&mut message, ranking.entry_ids.len());
+                try_put_count(&mut message, ranking.entry_ids.len())?;
                 for entry in &ranking.entry_ids {
                     message.extend_from_slice(entry.as_bytes());
                 }
@@ -227,36 +230,50 @@ impl Statement {
         }
         match &self.terms {
             Terms::Observation(terms) => {
-                put_string(&mut message, "observation");
-                put_string(&mut message, &terms.source);
+                try_put_string(&mut message, "observation")?;
+                try_put_string(&mut message, &terms.source)?;
                 message.extend_from_slice(&terms.start_observation_date.to_be_bytes());
                 message.extend_from_slice(&terms.end_observation_date.to_be_bytes());
-                put_strings(&mut message, &terms.targets);
-                put_strings(&mut message, &terms.scoring_fields);
+                try_put_strings(&mut message, &terms.targets)?;
+                try_put_strings(&mut message, &terms.scoring_fields)?;
                 message.extend_from_slice(&terms.number_of_values_per_entry.to_be_bytes());
-                put_string(&mut message, terms.scoring_rules.as_str());
-                put_count(&mut message, terms.lines.len());
+                try_put_string(&mut message, terms.scoring_rules.as_str())?;
+                try_put_count(&mut message, terms.lines.len())?;
                 for line in &terms.lines {
-                    put_string(&mut message, &line.target);
-                    put_string(&mut message, &line.metric);
+                    try_put_string(&mut message, &line.target)?;
+                    try_put_string(&mut message, &line.metric)?;
                     message.extend_from_slice(&line.lower.to_be_bytes());
                     message.extend_from_slice(&line.upper.to_be_bytes());
                     message.extend_from_slice(&line.window_hours.to_be_bytes());
                 }
             }
         }
-        message
+        Ok(message)
+    }
+
+    /// The bytes the digest commits to: the core, then each part's kind and fields. See
+    /// `docs/attestation.md`.
+    pub fn message(&self) -> Vec<u8> {
+        self.try_message()
+            .expect("event validation bounds every count")
     }
 
     /// The BIP340 tagged hash of [`Self::message`] under [`STATEMENT_TAG`].
     pub fn digest(&self) -> [u8; 32] {
+        self.try_digest()
+            .expect("event validation bounds every count")
+    }
+
+    /// Fallible variant of [`Self::digest`] for untrusted deserialized statements.
+    pub fn try_digest(&self) -> Result<[u8; 32], StatementError> {
+        let message = self.try_message()?;
         let tag = Sha256::digest(STATEMENT_TAG);
-        Sha256::new()
+        Ok(Sha256::new()
             .chain_update(tag)
             .chain_update(tag)
-            .chain_update(self.message())
+            .chain_update(message)
             .finalize()
-            .into()
+            .into())
     }
 }
 
@@ -265,28 +282,31 @@ impl SignedStatement {
     pub fn verify(&self, oracle: &XOnlyPublicKey) -> Result<(), StatementError> {
         let signature =
             Signature::from_str(&self.signature).map_err(|_| StatementError::Malformed)?;
+        let digest = self.statement.try_digest()?;
         Secp256k1::verification_only()
-            .verify_schnorr(&signature, &self.statement.digest(), oracle)
+            .verify_schnorr(&signature, &digest, oracle)
             .map_err(|_| StatementError::BadSignature)
     }
 }
 
-/// Lengths and counts are bounded far below `u16::MAX` by event validation.
-fn put_count(message: &mut Vec<u8>, count: usize) {
-    let count = u16::try_from(count).expect("event validation bounds every count");
+fn try_put_count(message: &mut Vec<u8>, count: usize) -> Result<(), StatementError> {
+    let count = u16::try_from(count).map_err(|_| StatementError::Malformed)?;
     message.extend_from_slice(&count.to_be_bytes());
+    Ok(())
 }
 
-fn put_string(message: &mut Vec<u8>, value: &str) {
-    put_count(message, value.len());
+fn try_put_string(message: &mut Vec<u8>, value: &str) -> Result<(), StatementError> {
+    try_put_count(message, value.len())?;
     message.extend_from_slice(value.as_bytes());
+    Ok(())
 }
 
-fn put_strings(message: &mut Vec<u8>, values: &[String]) {
-    put_count(message, values.len());
+fn try_put_strings(message: &mut Vec<u8>, values: &[String]) -> Result<(), StatementError> {
+    try_put_count(message, values.len())?;
     for value in values {
-        put_string(message, value);
+        try_put_string(message, value)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

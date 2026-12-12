@@ -113,31 +113,41 @@ impl WebSocketTransport {
     }
 }
 
+/// Total budget for one relay pass across all queued events.
+const RELAY_PASS_TIMEOUT: Duration = Duration::from_secs(45);
+
 impl Transport for WebSocketTransport {
     async fn publish(
         &self,
         relay: &str,
         events: &[Event],
     ) -> Result<Vec<Result<(), String>>, String> {
+        let deadline = tokio::time::Instant::now() + RELAY_PASS_TIMEOUT;
         let mut socket = timeout(STEP_TIMEOUT, self.connect(relay))
             .await
             .map_err(|_| "timed out connecting".to_owned())??;
         let mut results = Vec::with_capacity(events.len());
         for event in events {
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                break;
+            };
+            let step = remaining.min(STEP_TIMEOUT);
             let reply = async {
                 let message = serde_json::json!(["EVENT", event]).to_string();
                 socket.send(TEXT, message.as_bytes()).await?;
                 socket.accepted(&event.id.to_hex()).await
             };
-            match timeout(STEP_TIMEOUT, reply).await {
+            match timeout(step, reply).await {
                 Ok(Ok(result)) => results.push(result),
-                // The connection is lost: the rest are not sent.
+                // Record failure for the attempted event only; trailing unsent
+                // events remain untouched for the next pass.
                 Ok(Err(error)) => {
-                    results.resize(events.len(), Err(error));
+                    results.push(Err(error));
                     return Ok(results);
                 }
                 Err(_) => {
-                    results.resize(events.len(), Err("no reply from the relay".to_owned()));
+                    results.push(Err("no reply from the relay".to_owned()));
                     return Ok(results);
                 }
             }
@@ -256,13 +266,22 @@ impl WebSocket {
                 }
                 127 => {
                     let bytes = self.read(8).await?;
+                    // RFC 6455 §5.2: the most significant bit of a 64-bit length MUST be 0.
+                    if bytes[0] & 0x80 != 0 {
+                        return Err("relay message too large".to_owned());
+                    }
                     u64::from_be_bytes(bytes.try_into().unwrap_or([0xFF; 8]))
                 }
                 length => u64::from(length),
             };
             let length = usize::try_from(length)
                 .ok()
-                .filter(|length| message.len() + length <= MAX_MESSAGE_BYTES)
+                .filter(|&length| {
+                    message
+                        .len()
+                        .checked_add(length)
+                        .is_some_and(|total| total <= MAX_MESSAGE_BYTES)
+                })
                 .ok_or("relay message too large")?;
             let mask = if header[1] & 0x80 != 0 {
                 Some(self.read(4).await?)
@@ -452,5 +471,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_receive_rejects_overflowing_64bit_frame_length() {
+        let (mut server, client) = tokio::io::duplex(256);
+        let mut ws = WebSocket {
+            stream: Box::new(client),
+            pending: Vec::new(),
+            masked: true,
+        };
+        // Non-final 1-byte TEXT frame followed by a continuation frame claiming u64::MAX length.
+        let mut malicious = vec![0x01, 0x01, b'a', 0x80, 127];
+        malicious.extend_from_slice(&u64::MAX.to_be_bytes());
+        server.write_all(&malicious).await.unwrap();
+        let error = ws.receive().await.unwrap_err();
+        assert_eq!(error, "relay message too large");
     }
 }

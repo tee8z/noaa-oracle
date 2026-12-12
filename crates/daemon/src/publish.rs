@@ -32,6 +32,8 @@ use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::{S3Storage, keys::npub, parquet_file::PARTIAL};
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Must match the oracle's `MAX_UPLOAD_BYTES` limit (128 MiB).
+const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const UPLOADED: &str = "uploaded";
 const ARCHIVED: &str = "archived";
 const INVALID: &str = "invalid";
@@ -107,6 +109,10 @@ pub enum PublishError {
     Marker(#[source] io::Error),
     #[error("{name} is not a complete parquet file; set it aside as {name}.{INVALID}")]
     Incomplete { name: String },
+    #[error(
+        "{name} is {size} bytes, exceeding the {limit}-byte upload limit; set it aside as {name}.{INVALID}"
+    )]
+    TooLarge { name: String, size: u64, limit: u64 },
     #[error("setting aside an incomplete file failed")]
     SetAside(#[source] io::Error),
     #[error("signing the upload failed: {0}")]
@@ -167,6 +173,22 @@ impl Publisher {
     }
 
     async fn upload(&self, artifact: &Artifact) -> Result<(), PublishError> {
+        let meta = tokio::fs::metadata(&artifact.path)
+            .await
+            .map_err(|source| PublishError::Read {
+                path: artifact.path.clone(),
+                source,
+            })?;
+        if meta.len() > MAX_UPLOAD_BYTES {
+            tokio::fs::rename(&artifact.path, artifact.marker(INVALID))
+                .await
+                .map_err(PublishError::SetAside)?;
+            return Err(PublishError::TooLarge {
+                name: artifact.name.clone(),
+                size: meta.len(),
+                limit: MAX_UPLOAD_BYTES,
+            });
+        }
         let body = tokio::fs::read(&artifact.path)
             .await
             .map_err(|source| PublishError::Read {
@@ -210,18 +232,32 @@ impl Publisher {
                 status,
                 npub: npub(&self.keys),
             }),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
+                Err(PublishError::Unavailable { status })
+            }
             status if status.is_server_error() => Err(PublishError::Unavailable { status }),
-            status => Err(PublishError::Rejected {
-                name: artifact.name.clone(),
-                status,
-                body: response
+            status => {
+                let body: String = response
                     .text()
                     .await
                     .unwrap_or_default()
                     .chars()
                     .take(512)
-                    .collect(),
-            }),
+                    .collect();
+                if matches!(
+                    status,
+                    StatusCode::BAD_REQUEST
+                        | StatusCode::PAYLOAD_TOO_LARGE
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                ) {
+                    let _ = tokio::fs::rename(&artifact.path, artifact.marker(INVALID)).await;
+                }
+                Err(PublishError::Rejected {
+                    name: artifact.name.clone(),
+                    status,
+                    body,
+                })
+            }
         }
     }
 
@@ -533,5 +569,46 @@ mod tests {
         assert!(!old_partial.exists());
         assert!(!old_invalid.exists());
         assert!(recent_partial.exists(), "a write in progress is untouched");
+    }
+
+    #[tokio::test]
+    async fn permanent_413_rejections_are_set_aside_instead_of_retried_forever() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntoo large",
+                )
+                .await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let day = directory.path().join("2030-01-01");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join("forecasts_2030-01-01T00:00:00Z.parquet");
+        std::fs::write(&file, b"PAR1bodyPAR1").unwrap();
+
+        let publisher = Publisher::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            Keys::generate(),
+            None,
+            logger(),
+        )
+        .unwrap();
+        assert_eq!(publisher.publish_pending(directory.path()).await, 1);
+        assert!(!file.exists());
+        assert!(
+            day.join("forecasts_2030-01-01T00:00:00Z.parquet.invalid")
+                .exists()
+        );
+        assert_eq!(publisher.publish_pending(directory.path()).await, 0);
+        server.await.unwrap();
     }
 }

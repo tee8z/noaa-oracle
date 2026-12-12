@@ -18,6 +18,6 @@ pub use coordinates::{
 pub use domains::*;
 pub use s3_storage::S3Storage;
 pub use utils::{
-    Cli, ConfigError, Configuration, FetchError, RateLimiter, S3Settings, XmlFetcher, parse_xml,
-    redact, setup_logger,
+    Cli, ConfigError, Configuration, FetchError, MAX_FORECAST_XML_BYTES, RateLimiter, S3Settings,
+    XmlFetcher, parse_xml, redact, setup_logger,
 };

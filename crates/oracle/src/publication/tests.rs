@@ -208,6 +208,45 @@ fn records_that_do_not_verify_are_refused() {
         .replace("\"outcome_index\":2", "\"outcome_index\":1");
     assert_ne!(edited.content, event.content);
     assert_eq!(parse_event(&edited), Err(RecordError::Signature));
+
+    // Unattested records cannot smuggle forged outcome_index or winners.
+    let mut smuggled = fixture.announcement();
+    smuggled.outcome_index = Some(0);
+    assert_eq!(smuggled.verify(), Err(RecordError::Attestation));
+
+    // Out-of-bounds outcomes are refused before allocating permutations.
+    let mut oom = fixture.announcement();
+    oom.outcomes = Outcomes::Ranking {
+        entries: 100,
+        places: 5,
+    };
+    assert!(matches!(oom.verify(), Err(RecordError::Content(_))));
+
+    // Tampering with statement-bound metadata, outcomes, or locking_points_sha256 fails.
+    let mut with_stmt = record.clone();
+    with_stmt.statement = Some(fixture.statement(fixture.nonce.point));
+    assert_eq!(with_stmt.verify(), Ok(Some(2)));
+
+    let mut wrong_outcomes = with_stmt.clone();
+    wrong_outcomes.outcomes = Outcomes::Ranking {
+        entries: 4,
+        places: 1,
+    };
+    assert_eq!(wrong_outcomes.verify(), Err(RecordError::StatementMismatch));
+
+    let mut wrong_expiry = with_stmt.clone();
+    wrong_expiry.expiry = Some(1_790_086_401);
+    assert_eq!(wrong_expiry.verify(), Err(RecordError::StatementMismatch));
+
+    let mut wrong_hash = with_stmt.clone();
+    wrong_hash.locking_points_sha256 = "00".repeat(32);
+    assert_eq!(wrong_hash.verify(), Err(RecordError::StatementMismatch));
+
+    // Oversized untrusted statement strings return Statement error without panicking.
+    let mut huge_stmt = with_stmt.clone();
+    let Terms::Observation(ref mut terms) = huge_stmt.statement.as_mut().unwrap().statement.terms;
+    terms.source = "x".repeat(70_000);
+    assert_eq!(huge_stmt.verify(), Err(RecordError::Statement));
 }
 
 #[test]

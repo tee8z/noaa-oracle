@@ -186,14 +186,24 @@ pub async fn get_coordinates(fetcher: Arc<XmlFetcher>) -> Result<CityWeather, Er
     Ok(get_coordinates_with_evidence(fetcher).await?.0)
 }
 
+/// Upper bound on US stations parsed from the upstream catalog.
+const MAX_US_STATIONS: usize = 5_000;
+
 pub async fn get_coordinates_with_evidence(
     fetcher: Arc<XmlFetcher>,
 ) -> Result<(CityWeather, StationCatalogEvidence), Error> {
     let raw_xml = fetcher.fetch_xml_gzip(STATION_CATALOG_URL).await?;
     let received_at = time::OffsetDateTime::now_utc();
     let converted_xml: WxStationIndex = parse_xml(&raw_xml)?;
+    let weather = us_stations(converted_xml);
+    if weather.city_data.len() > MAX_US_STATIONS {
+        return Err(anyhow::anyhow!(
+            "station catalog returned {} US stations, exceeding cap of {MAX_US_STATIONS}",
+            weather.city_data.len()
+        ));
+    }
     Ok((
-        us_stations(converted_xml),
+        weather,
         StationCatalogEvidence {
             raw_xml,
             received_at,

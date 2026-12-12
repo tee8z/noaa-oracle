@@ -1035,7 +1035,7 @@ impl ObservationService {
         }
         audit.written = observations.len();
         let sidecar = format!("{output_path}.quality.json");
-        let audit_json = persist_audit(Path::new(&sidecar), &audit)?;
+        let _sidecar_json = persist_audit(Path::new(&sidecar), &audit)?;
         if audit.unrepresentable > 0 && audit.coverage.is_none() {
             return Err(anyhow!(
                 "{} configured METAR reports cannot be represented; publication refused; evidence: {}",
@@ -1052,21 +1052,26 @@ impl ObservationService {
                 sidecar
             );
         }
+        // Coverage and precipitation have dedicated footer keys below; omit them from
+        // `observation_audit` inside the Parquet footer so they are never serialized twice.
+        let coverage = audit.coverage.take();
+        let precipitation = audit.precipitation.take();
+        let footer_audit_json = serde_json::to_string(&audit)?;
         let (output, file) = PartialFile::create(output_path)
             .map_err(|e| anyhow!("failed to create parquet file: {}", e))?;
         let mut metadata = vec![
             KeyValue::new("source_url".into(), Some(audit.source_url.into())),
             KeyValue::new("source_sha256".into(), Some(audit.source_sha256.clone())),
             KeyValue::new("validation_version".into(), Some(VALIDATION_VERSION.into())),
-            KeyValue::new("observation_audit".into(), Some(audit_json)),
+            KeyValue::new("observation_audit".into(), Some(footer_audit_json)),
         ];
-        if let Some(coverage) = audit.coverage {
+        if let Some(coverage) = coverage {
             metadata.push(KeyValue::new(
                 "observation_coverage".into(),
                 Some(serde_json::to_string(coverage)?),
             ));
         }
-        if let Some(precipitation) = audit.precipitation {
+        if let Some(precipitation) = precipitation {
             metadata.push(KeyValue::new(
                 "precipitation_observations".into(),
                 Some(serde_json::to_string(precipitation)?),

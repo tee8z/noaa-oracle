@@ -11,6 +11,8 @@ use crate::publication::Stage;
 const FIRST_RETRY_SECONDS: i64 = 30;
 /// Longest wait between attempts.
 const MAX_RETRY_SECONDS: i64 = 3600;
+/// Stop retrying permanently broken relays after ~7 days of hourly attempts.
+const MAX_ATTEMPTS: i64 = 168;
 /// Relay errors are kept short; they are only read by operators.
 const MAX_ERROR_CHARS: usize = 500;
 
@@ -92,7 +94,8 @@ impl PublicationStore {
         Ok(added)
     }
 
-    /// Unpublished rows for `relays` due at `now`, longest waiting first.
+    /// Unpublished rows for `relays` due at `now`, round-robined across relays
+    /// so one failing or stalled relay cannot starve healthy relays.
     pub(super) async fn due_publications(
         &self,
         pool: &SqlitePool,
@@ -105,12 +108,24 @@ impl PublicationStore {
         }
         // Only `?` placeholders are interpolated; relays are bound.
         let sql = format!(
-            "SELECT event_id, stage, relay FROM nostr_outbox
-             WHERE published_at IS NULL AND next_attempt_at <= ? AND relay IN ({})
-             ORDER BY next_attempt_at, event_id, relay LIMIT ?",
+            "WITH ranked AS (
+                 SELECT event_id, stage, relay, next_attempt_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY relay
+                            ORDER BY next_attempt_at, event_id, stage
+                        ) AS relay_rank
+                 FROM nostr_outbox
+                 WHERE published_at IS NULL
+                   AND attempts < ?
+                   AND next_attempt_at <= ?
+                   AND relay IN ({})
+             )
+             SELECT event_id, stage, relay FROM ranked
+             ORDER BY relay_rank, next_attempt_at, event_id, relay
+             LIMIT ?",
             vec!["?"; relays.len()].join(",")
         );
-        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(now);
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(MAX_ATTEMPTS).bind(now);
         for relay in relays {
             query = query.bind(relay);
         }
@@ -145,10 +160,10 @@ impl PublicationStore {
         // Only `?` placeholders are interpolated; relays are bound.
         let sql = format!(
             "SELECT COUNT(*) FROM nostr_outbox
-             WHERE published_at IS NULL AND relay IN ({})",
+             WHERE published_at IS NULL AND attempts < ? AND relay IN ({})",
             vec!["?"; relays.len()].join(",")
         );
-        let mut query = sqlx::query_scalar(AssertSqlSafe(sql));
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).bind(MAX_ATTEMPTS);
         for relay in relays {
             query = query.bind(relay);
         }
