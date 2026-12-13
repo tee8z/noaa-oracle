@@ -535,3 +535,197 @@ pub async fn current(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::sources::{Metric, ParRule, Reading, SourceId};
+    use async_trait::async_trait;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use time::macros::datetime;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn fit_partition_boundary_and_fit_lines_exact_min_windows_and_miss_sign() {
+        // n = 24 so 2/3 * n == 16.0 exactly in f64, with below[4] == 16.
+        // Original (<) starts `around(2/3)` at b = 1 (upper = 1.5); mutant (<=) starts at b = 2 (2.5).
+        let mut misses = Vec::with_capacity(24);
+        misses.extend(std::iter::repeat_n(0.0, 4));
+        misses.extend(std::iter::repeat_n(1.0, 9));
+        misses.push(2.0);
+        misses.push(3.0);
+        misses.push(4.0);
+        misses.extend(std::iter::repeat_n(5.0, 8));
+        assert_eq!(
+            fit(&misses),
+            Some(Band {
+                lower: 0.5,
+                upper: 1.5
+            })
+        );
+
+        // fit_lines: exact pairs.len() == min_windows produces lines, and miss = observed - baseline.
+        let fitted_at = datetime!(2030-02-01 00:00 UTC);
+        let pairs = [68.0, 70.0, 72.0]
+            .into_iter()
+            .enumerate()
+            .map(|(day, observed)| LinePair {
+                target: "KAAA".into(),
+                metric: "temp_high".into(),
+                window_start: datetime!(2030-01-01 00:00 UTC) + Duration::days(day as i64),
+                baseline: 70.0,
+                observed,
+            })
+            .collect::<Vec<_>>();
+        let lines = fit_lines(&pairs, 3, 24, fitted_at);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].lower, -1.0);
+        assert_eq!(lines[0].upper, 1.0);
+    }
+
+    struct StubSource {
+        windows: Mutex<Vec<(OffsetDateTime, OffsetDateTime)>>,
+        empty: AtomicBool,
+    }
+
+    impl StubSource {
+        fn new() -> Self {
+            Self {
+                windows: Mutex::new(Vec::new()),
+                empty: AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl OutcomeSource for StubSource {
+        fn id(&self) -> SourceId {
+            SourceId::new("stub")
+        }
+
+        fn metrics(&self) -> &'static [Metric] {
+            &[Metric {
+                id: "m",
+                par: ParRule::Exact,
+                calibrated: true,
+            }]
+        }
+
+        fn validate_target(&self, _target: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        async fn line_targets(&self) -> Result<Vec<String>, SourceError> {
+            Ok(vec!["KAAA".into()])
+        }
+
+        async fn readings(
+            &self,
+            window: ObservationWindow,
+            targets: &[String],
+        ) -> Result<Vec<Reading>, SourceError> {
+            self.windows
+                .lock()
+                .unwrap()
+                .push((window.start, window.end));
+            if self.empty.load(Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            let day = window.start.unix_timestamp() / 86_400;
+            Ok(targets
+                .iter()
+                .map(|target| Reading {
+                    target: target.clone(),
+                    metric: "m".into(),
+                    baseline: Some(70.0),
+                    observed: Some(70.0 + ((day % 5) as f64 - 2.0)),
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pass_enforces_shared_budget_window_end_daily_refit_and_late_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+        let source = StubSource::new();
+
+        // Shared budget across two window lengths: 3 windows for 24h exhausts budget for 48h.
+        let multi = LineSettings {
+            lookback_days: 5,
+            min_windows: 3,
+            window_hours: vec![24, 48],
+            settle_after: Duration::hours(3),
+            windows_per_pass: 3,
+            targets_per_query: 10,
+        };
+        let day1 = datetime!(2030-01-10 12:00 UTC);
+        let pass = run_pass(&db, &source, &multi, day1).await.unwrap();
+        assert_eq!(pass.windows, 3, "budget is shared across window lengths");
+        assert_eq!(pass.pairs, 3);
+        assert_eq!(pass.lines, 2, "station and pooled lines are counted");
+        {
+            let recorded = source.windows.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            for (start, end) in recorded.iter() {
+                assert_eq!(*end - *start, Duration::hours(24));
+            }
+        }
+
+        // Next UTC day before new window settles: read_now == 0, but stale triggers refit.
+        // lookback_days = 4 keeps all three previously read windows (Jan 7..=9) in range.
+        let single = LineSettings {
+            lookback_days: 4,
+            min_windows: 3,
+            window_hours: vec![24],
+            settle_after: Duration::hours(3),
+            windows_per_pass: 3,
+            targets_per_query: 10,
+        };
+        let next_day_early = datetime!(2030-01-11 01:00 UTC);
+        let refit = run_pass(&db, &source, &single, next_day_early)
+            .await
+            .unwrap();
+        assert_eq!(refit.windows, 0);
+        assert_eq!(refit.lines, 2, "earlier UTC day fit triggers daily refit");
+
+        // Empty window read at exact `late` is NOT re-read when now == late (kills < -> <=).
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, writer2) = Database::open(dir2.path()).await.unwrap();
+        let shutdown2 = CancellationToken::new();
+        let writer2 = tokio::spawn(writer2.run(shutdown2.clone()));
+        let empty_source = StubSource::new();
+        empty_source.empty.store(true, Ordering::SeqCst);
+        let empty_settings = LineSettings {
+            lookback_days: 2,
+            min_windows: 3,
+            window_hours: vec![24],
+            settle_after: Duration::hours(3),
+            windows_per_pass: 5,
+            targets_per_query: 10,
+        };
+        // Window 2030-01-08 00:00 has late = 2030-01-10 00:00 UTC.
+        let exact_late = datetime!(2030-01-10 00:00 UTC);
+        let first_empty = run_pass(&db2, &empty_source, &empty_settings, exact_late)
+            .await
+            .unwrap();
+        assert_eq!(first_empty.windows, 1);
+        let second_empty = run_pass(&db2, &empty_source, &empty_settings, exact_late)
+            .await
+            .unwrap();
+        assert_eq!(
+            second_empty.windows, 0,
+            "an empty window read at `late` is not re-read"
+        );
+
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+        shutdown2.cancel();
+        writer2.await.unwrap().unwrap();
+    }
+}

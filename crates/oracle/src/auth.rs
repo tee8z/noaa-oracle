@@ -317,3 +317,226 @@ impl IntoResponse for AuthError {
         (status, Json(body)).into_response()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AppParts, Background, Database, FileData, WeatherData,
+        file_access::FileAccess,
+        oracle::{Oracle, system_clock},
+        sources::{NoaaWeather, Sources},
+        weather_data::WeatherAccess,
+    };
+    use axum::body::Body;
+    use nostr::{
+        event::{EventBuilder, FinalizeEvent, Tag},
+        key::Keys,
+        types::Timestamp,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    fn sign_header(
+        keys: &Keys,
+        kind: Kind,
+        content: &str,
+        url: &str,
+        method: &str,
+        created_at: i64,
+        padding: Option<String>,
+    ) -> String {
+        let mut tags = vec![Tag::custom("u", [url]), Tag::custom("method", [method])];
+        if let Some(pad) = padding {
+            tags.push(Tag::custom("pad", [pad]));
+        }
+        let event = EventBuilder::new(kind, content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(u64::try_from(created_at).unwrap()))
+            .finalize(keys)
+            .unwrap();
+        format!(
+            "Nostr {}",
+            BASE64.encode(serde_json::to_vec(&event).unwrap())
+        )
+    }
+
+    #[test]
+    fn auth_policy_is_known_decode_limits_and_error_codes() {
+        let coord = Keys::generate();
+        let uploader = Keys::generate();
+        let stranger = Keys::generate();
+        let policy = AuthPolicy::new(
+            "https://oracle.example.com",
+            [coord.public_key()],
+            [uploader.public_key()],
+        );
+        assert!(policy.is_known(&coord.public_key()));
+        assert!(policy.is_known(&uploader.public_key()));
+        assert!(!policy.is_known(&stranger.public_key()));
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Valid NIP-98 header between (8 + 1024) and (8 * 1024) bytes succeeds.
+        let medium = sign_header(
+            &coord,
+            Kind::HttpAuth,
+            "",
+            "https://oracle.example.com/test",
+            "GET",
+            now,
+            Some("a".repeat(1500)),
+        );
+        assert!(medium.len() > 8 + 1024 && medium.len() <= MAX_HEADER_BYTES);
+        assert!(decode_nip98_event(medium.as_bytes()).is_ok());
+
+        // Oversized valid NIP-98 header (> MAX_HEADER_BYTES) is rejected.
+        let oversized = sign_header(
+            &coord,
+            Kind::HttpAuth,
+            "",
+            "https://oracle.example.com/test",
+            "GET",
+            now,
+            Some("a".repeat(7000)),
+        );
+        assert!(oversized.len() > MAX_HEADER_BYTES);
+        assert!(matches!(
+            decode_nip98_event(oversized.as_bytes()),
+            Err(AuthError::Malformed)
+        ));
+
+        // Non-empty content on Kind::HttpAuth and wrong kind with empty content both fail.
+        let with_content = sign_header(
+            &coord,
+            Kind::HttpAuth,
+            "not empty",
+            "https://oracle.example.com/test",
+            "GET",
+            now,
+            None,
+        );
+        assert!(matches!(
+            decode_nip98_event(with_content.as_bytes()),
+            Err(AuthError::Malformed)
+        ));
+        let wrong_kind = sign_header(
+            &coord,
+            Kind::TextNote,
+            "",
+            "https://oracle.example.com/test",
+            "GET",
+            now,
+            None,
+        );
+        assert!(matches!(
+            decode_nip98_event(wrong_kind.as_bytes()),
+            Err(AuthError::Malformed)
+        ));
+
+        // AuthError::code returns stable machine codes.
+        assert_eq!(AuthError::Missing.code(), "missing");
+        assert_eq!(AuthError::Malformed.code(), "malformed");
+        assert_eq!(AuthError::Expired.code(), "expired");
+        assert_eq!(AuthError::Mismatch.code(), "mismatch");
+        assert_eq!(AuthError::BadSignature.code(), "bad_signature");
+        assert_eq!(AuthError::PayloadMismatch.code(), "payload_mismatch");
+        assert_eq!(AuthError::NotAllowed.code(), "not_allowed");
+        assert_eq!(AuthError::Replayed.code(), "replayed");
+        assert_eq!(AuthError::Busy.code(), "busy");
+        assert_eq!(AuthError::Body.code(), "body");
+    }
+
+    #[tokio::test]
+    async fn signed_extractor_enforces_is_known_and_exact_age_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let weather_dir = dir.path().join("weather");
+        std::fs::create_dir_all(&weather_dir).unwrap();
+        let (database, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+        let file_access: Arc<dyn FileData> =
+            Arc::new(FileAccess::new(weather_dir.to_string_lossy().into_owned()));
+        let weather = WeatherAccess::with_derived_forecasts(
+            file_access.clone(),
+            &weather_dir.join("derived"),
+        );
+        let settlement_weather = Arc::new(weather.settlement_access());
+        let weather_db: Arc<dyn WeatherData> = Arc::new(weather);
+        let sources = Sources::new(Arc::new(NoaaWeather::new(settlement_weather)), []);
+        let oracle = Oracle::new(
+            database.clone(),
+            sources,
+            &dir.path().join("oracle.pem"),
+            system_clock(),
+        )
+        .await
+        .unwrap();
+
+        let coord = Keys::generate();
+        let stranger = Keys::generate();
+        let state = Arc::new(AppState::new(AppParts {
+            remote_url: "https://oracle.example.com".into(),
+            weather_dir,
+            auth: AuthPolicy::new("https://oracle.example.com", [coord.public_key()], []),
+            file_access,
+            weather_db,
+            oracle: Arc::new(oracle),
+            database,
+            background: Background::new(),
+        }));
+
+        // Exact MAX_EVENT_AGE boundary is accepted for a known signer (kills > -> >= and delete !).
+        let mut verified_boundary = false;
+        for _ in 0..5 {
+            let before = OffsetDateTime::now_utc().unix_timestamp();
+            let header = sign_header(
+                &coord,
+                Kind::HttpAuth,
+                "",
+                "https://oracle.example.com/oracle/test",
+                "GET",
+                before - MAX_EVENT_AGE.as_secs() as i64,
+                None,
+            );
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/oracle/test")
+                .header(AUTHORIZATION, header)
+                .body(Body::empty())
+                .unwrap();
+            let result = Signed::from_request(request, &state).await;
+            let after = OffsetDateTime::now_utc().unix_timestamp();
+            if before == after {
+                let signed = result.expect("exact MAX_EVENT_AGE boundary must be accepted");
+                assert_eq!(signed.pubkey, coord.public_key());
+                verified_boundary = true;
+                break;
+            }
+        }
+        assert!(verified_boundary);
+
+        // Unknown signer is rejected by Signed (required_role: None).
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let header = sign_header(
+            &stranger,
+            Kind::HttpAuth,
+            "",
+            "https://oracle.example.com/oracle/test",
+            "GET",
+            now,
+            None,
+        );
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/oracle/test")
+            .header(AUTHORIZATION, header)
+            .body(Body::empty())
+            .unwrap();
+        assert!(matches!(
+            Signed::from_request(request, &state).await,
+            Err(AuthError::NotAllowed)
+        ));
+
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+    }
+}

@@ -638,4 +638,181 @@ mod tests {
             "unreadable parquet file must fail with Error::Io, not Error::NotFound"
         );
     }
+
+    #[test]
+    fn matches_kind_filtering_date_range_and_equal_bounds_prefixes() {
+        let obs = ParquetFileName::parse("observations_2026-01-21T10:00:00Z.parquet").unwrap();
+        let fc = ParquetFileName::parse("forecasts_2026-01-21T10:00:00Z.parquet").unwrap();
+
+        // Only observations requested while forecasts is None must reject forecasts (kills && -> ||).
+        let only_obs = FileParams {
+            start: None,
+            end: None,
+            observations: Some(true),
+            forecasts: None,
+        };
+        assert!(obs.matches(&only_obs));
+        assert!(!fc.matches(&only_obs));
+
+        let only_fc = FileParams {
+            start: None,
+            end: None,
+            observations: None,
+            forecasts: Some(true),
+        };
+        assert!(!obs.matches(&only_fc));
+        assert!(fc.matches(&only_fc));
+
+        // is_date_in_range rejects dates before start-1d and after end+1d (kills -> true, && -> ||).
+        let range = bounds("2026-01-21T00:00:00Z", "2026-01-22T00:00:00Z");
+        assert!(!is_date_in_range(
+            time::macros::date!(2026 - 01 - 19),
+            &range
+        ));
+        assert!(!is_date_in_range(
+            time::macros::date!(2026 - 01 - 24),
+            &range
+        ));
+        assert!(is_date_in_range(
+            time::macros::date!(2026 - 01 - 21),
+            &range
+        ));
+
+        // listing_prefixes accepts start == end (kills > -> >=).
+        let equal = bounds("2026-01-21T12:00:00Z", "2026-01-21T12:00:00Z");
+        assert_eq!(
+            listing_prefixes(&equal).unwrap(),
+            vec![
+                "weather_data/2026-01-20/",
+                "weather_data/2026-01-21/",
+                "weather_data/2026-01-22/",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_file_access_keys_paginated_listing_filtering_and_download() {
+        use axum::{
+            Router, extract::Query, http::StatusCode, response::IntoResponse, routing::get,
+        };
+        use std::{
+            collections::HashMap,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let list_handler = move |Query(query): Query<HashMap<String, String>>| {
+            let count = requests.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if count >= 8 {
+                    return (StatusCode::FORBIDDEN, "pagination loop guard").into_response();
+                }
+                let prefix = query.get("prefix").map(String::as_str).unwrap_or("");
+                let token = query.get("continuation-token").map(String::as_str);
+                let xml = if prefix == "weather_data/2026-01-21/" {
+                    if token == Some("page2") {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>weather_data/2026-01-21/observations_2026-01-21T11:00:00Z.parquet</Key></Contents>
+</ListBucketResult>"#
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>page2</NextContinuationToken>
+  <Contents><Key>weather_data/2026-01-21/observations_2026-01-21T10:00:00Z.parquet</Key></Contents>
+  <Contents><Key>weather_data/2026-01-21/forecasts_2026-01-21T10:00:00Z.parquet</Key></Contents>
+  <Contents><Key>weather_data/2026-01-21/notes.txt</Key></Contents>
+</ListBucketResult>"#
+                    }
+                } else {
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <IsTruncated>false</IsTruncated>
+</ListBucketResult>"#
+                };
+                (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
+            }
+        };
+        let router = Router::new()
+            .route("/test-bucket", get(list_handler.clone()))
+            .route("/test-bucket/", get(list_handler))
+            .route(
+                "/test-bucket/{*key}",
+                get(
+                    |axum::extract::Path(key): axum::extract::Path<String>| async move {
+                        if key
+                            == "weather_data/2026-01-21/observations_2026-01-21T10:00:00Z.parquet"
+                        {
+                            (StatusCode::OK, b"PAR1s3dataPAR1".as_slice()).into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "test",
+            ))
+            .endpoint_url(format!("http://{addr}"))
+            .load()
+            .await;
+        let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config)
+            .force_path_style(true)
+            .build();
+        let s3 = S3FileAccess {
+            client: aws_sdk_s3::Client::from_conf(s3_config),
+            bucket: "test-bucket".into(),
+        };
+
+        let file = ParquetFileName::parse("observations_2026-01-21T10:00:00Z.parquet").unwrap();
+        assert_eq!(
+            S3FileAccess::s3_key(&file),
+            "weather_data/2026-01-21/observations_2026-01-21T10:00:00Z.parquet"
+        );
+        assert_eq!(
+            s3.build_file_path(&file),
+            "weather_data/2026-01-21/observations_2026-01-21T10:00:00Z.parquet"
+        );
+        assert_eq!(
+            s3.build_file_paths(vec![
+                "observations_2026-01-21T10:00:00Z.parquet".into(),
+                "invalid.txt".into(),
+            ]),
+            vec!["weather_data/2026-01-21/observations_2026-01-21T10:00:00Z.parquet"]
+        );
+
+        let params = bounds("2026-01-21T00:00:00Z", "2026-01-21T23:59:59Z");
+        let mut names = s3.grab_file_names(params).await.unwrap();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "observations_2026-01-21T10:00:00Z.parquet",
+                "observations_2026-01-21T11:00:00Z.parquet",
+            ]
+        );
+
+        let body = s3.download_file(&file).await.unwrap();
+        let bytes = axum::body::to_bytes(body, 1024).await.unwrap();
+        assert_eq!(bytes.as_ref(), b"PAR1s3dataPAR1");
+
+        server.abort();
+    }
 }

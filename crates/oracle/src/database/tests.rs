@@ -1220,3 +1220,193 @@ async fn authentication_claims_survive_restart_and_race_across_writers() {
     bounded(first_task).await.unwrap().unwrap();
     bounded(second_task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn retry_backoff_lease_epoch_ms_recent_publications_and_event_store_guards() {
+    let (_directory, database, writer) = open(16).await;
+    let (shutdown, task) = start(writer);
+
+    // 1. take_lease stores epoch ms (kills / -> % on unix_timestamp_nanos).
+    assert!(
+        bounded(database.take_lease("etl", "holder", Duration::from_secs(60)))
+            .await
+            .unwrap()
+    );
+    let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM leases WHERE name = 'etl'")
+        .fetch_one(database.db.readers())
+        .await
+        .unwrap();
+    assert!(
+        expires_at > 1_000_000_000_000,
+        "expected epoch ms, got {expires_at}"
+    );
+
+    // 2. retry_while_open doubles delay each retry (5 + 10 + 20 = 35ms vs /2 = 8ms).
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let retry_result: Result<(), WriteError> = database
+        .retry_while_open(|| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 3 {
+                    Err(WriteError::Unavailable)
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+    let elapsed = started.elapsed();
+    tokio::time::resume();
+    assert!(retry_result.is_ok());
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert!(
+        elapsed >= Duration::from_millis(30),
+        "expected exponential backoff >= 30ms, got {elapsed:?}"
+    );
+
+    // 3. claim_auth_event accepts exact expires_at == now (kills < -> <=).
+    let events_store = database.events.clone();
+    let claimed_at_exact_now = bounded(database.db.write(move |conn, now| {
+        Box::pin(async move {
+            events_store
+                .claim_auth_event(conn, "exact-now-boundary", now.unix_timestamp(), 8, now)
+                .await
+                .map_err(WriteError::from)
+        })
+    }))
+    .await
+    .unwrap();
+    assert!(claimed_at_exact_now);
+
+    // 4. submit_event_entries rejects each individual closed condition independently.
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let early_clock: crate::oracle::Clock = Arc::new(move || now);
+    let attested_event = add(&database, 2).await;
+    bounded(database.record_attestation(attested_event.id, MaybeScalar::Zero))
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded(database.submit_event_entries(
+            attested_event.id,
+            attested_event.coordinator_pubkey.clone(),
+            vec![
+                entry(attested_event.id, "KORD"),
+                entry(attested_event.id, "KSAW"),
+            ],
+            early_clock.clone(),
+        ))
+        .await
+        .unwrap(),
+        SubmitEntriesOutcome::Closed
+    );
+
+    let settled_empty = add(&database, 2).await;
+    assert!(
+        bounded(database.settle_without_entries(settled_empty.id, now))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        bounded(database.submit_event_entries(
+            settled_empty.id,
+            settled_empty.coordinator_pubkey.clone(),
+            vec![
+                entry(settled_empty.id, "KORD"),
+                entry(settled_empty.id, "KSAW"),
+            ],
+            early_clock.clone(),
+        ))
+        .await
+        .unwrap(),
+        SubmitEntriesOutcome::Closed
+    );
+
+    let past_end = add(&database, 2).await;
+    let closed_at = past_end.end_observation_date;
+    let late_clock: crate::oracle::Clock = Arc::new(move || closed_at);
+    assert_eq!(
+        bounded(database.submit_event_entries(
+            past_end.id,
+            past_end.coordinator_pubkey.clone(),
+            vec![entry(past_end.id, "KORD"), entry(past_end.id, "KSAW")],
+            late_clock,
+        ))
+        .await
+        .unwrap(),
+        SubmitEntriesOutcome::Closed
+    );
+
+    // 5. settle_event rejects empty scores, wrong score count, and duplicate entry ids.
+    let reading = vec![Reading {
+        target: "KORD".into(),
+        metric: "temp_high".into(),
+        baseline: Some(60.0),
+        observed: Some(70.0),
+    }];
+    let no_entries = add(&database, 2).await;
+    assert!(
+        bounded(database.settle_event(
+            no_entries.id,
+            reading.clone(),
+            vec![],
+            MaybeScalar::Zero,
+            early_clock.clone(),
+        ))
+        .await
+        .is_err()
+    );
+
+    let two_entries = add(&database, 2).await;
+    let e1 = entry(two_entries.id, "KORD");
+    let e2 = entry(two_entries.id, "KSAW");
+    assert!(
+        bounded(database.add_event_entries(two_entries.id, vec![e1.clone(), e2]))
+            .await
+            .unwrap()
+    );
+    let score_e1 = EntryScore {
+        id: e1.id,
+        base_score: 10,
+        total_score: 100_000,
+    };
+    // Wrong count (1 score for 2 entries).
+    assert!(
+        bounded(database.settle_event(
+            two_entries.id,
+            reading.clone(),
+            vec![score_e1],
+            MaybeScalar::Zero,
+            early_clock.clone(),
+        ))
+        .await
+        .is_err()
+    );
+    // Duplicate entry id (2 scores, 1 distinct id).
+    assert!(
+        bounded(database.settle_event(
+            two_entries.id,
+            reading,
+            vec![score_e1, score_e1],
+            MaybeScalar::Zero,
+            early_clock,
+        ))
+        .await
+        .is_err()
+    );
+
+    // 6. queue_recent_publications accumulates rows across multiple relays and both stages.
+    let relays = vec!["wss://r1.example.com".into(), "wss://r2.example.com".into()];
+    let since = now.unix_timestamp();
+    let queued =
+        bounded(database.queue_recent_publications(since, relays.clone(), now.unix_timestamp()))
+            .await
+            .unwrap();
+    // All events created above have signing_date > now; attested_event contributes both stages.
+    assert!(queued >= 10, "expected >= 10 queued rows, got {queued}");
+    assert_eq!(database.publication_backlog(&relays).await.unwrap(), queued);
+
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}

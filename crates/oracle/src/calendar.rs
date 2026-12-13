@@ -235,6 +235,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn day_sql_starts_two_days_before_from_and_caps_at_65_when_clauses() {
+        let calendar = new_york();
+        let sql = calendar.day_sql(
+            "ts",
+            datetime!(2026-11-01 12:00 UTC),
+            datetime!(2026-11-02 12:00 UTC),
+        );
+        // Two days before 2026-11-01 is 2026-10-30 (not +2 days = 2026-11-03).
+        assert!(sql.contains("'2026-10-30 00:00:00'"), "{sql}");
+        assert!(sql.contains("'2026-11-03 00:00:00'"), "{sql}");
+
+        let wide = calendar.day_sql(
+            "ts",
+            datetime!(2026-01-01 00:00 UTC),
+            datetime!(2026-06-01 00:00 UTC),
+        );
+        assert_eq!(wide.matches(" WHEN ").count(), 65);
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;

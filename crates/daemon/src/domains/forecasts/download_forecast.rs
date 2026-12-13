@@ -1160,3 +1160,415 @@ mod request_window_tests {
 #[cfg(test)]
 #[path = "native_interval_tests.rs"]
 mod native_interval_tests;
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+    use time::macros::datetime;
+    use tokio::io::AsyncReadExt;
+
+    fn sample_station(id: &str, lat: &str, lon: &str) -> WeatherStation {
+        WeatherStation {
+            station_id: id.into(),
+            station_name: id.into(),
+            state: "IL".into(),
+            iata_id: id.into(),
+            elevation_m: None,
+            latitude: lat.into(),
+            longitude: lon.into(),
+            reports_metar: true,
+        }
+    }
+
+    fn base_row() -> WeatherForecast {
+        let start = datetime!(2026-09-17 08:00:00 UTC);
+        let end = datetime!(2026-09-17 20:00:00 UTC);
+        WeatherForecast {
+            station_id: "KORD".into(),
+            station_name: String::new(),
+            latitude: "41.98".into(),
+            longitude: "-87.90".into(),
+            generated_at: start,
+            begin_time: start,
+            end_time: end,
+            max_temp: None,
+            min_temp: None,
+            temperature_unit_code: Units::Fahrenheit.to_string(),
+            wind_speed: None,
+            wind_speed_unit_code: Units::Knots.to_string(),
+            wind_direction: None,
+            wind_direction_unit_code: Units::DegreesTrue.to_string(),
+            relative_humidity_max: None,
+            relative_humidity_min: None,
+            relative_humidity_unit_code: Units::Percent.to_string(),
+            liquid_precipitation_amt: None,
+            liquid_precipitation_unit_code: Units::Inches.to_string(),
+            snow_amt: None,
+            snow_amt_unit_code: Units::Inches.to_string(),
+            snow_ratio: None,
+            snow_ratio_unit_code: Units::Percent.to_string(),
+            ice_amt: None,
+            ice_amt_unit_code: Units::Inches.to_string(),
+            twelve_hour_probability_of_precipitation: None,
+            twelve_hour_probability_of_precipitation_unit_code: Units::Percent.to_string(),
+            provenance: ForecastProvenance {
+                location: "point1".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn sample_range() -> TimeRange {
+        TimeRange {
+            key: "k-p12h-1".into(),
+            start_time: datetime!(2026-09-17 08:00:00 UTC),
+            end_time: Some(datetime!(2026-09-17 20:00:00 UTC)),
+        }
+    }
+
+    #[test]
+    fn forecast_conversion_provenance_constants_coverage_url_and_retriable_errors() {
+        assert_eq!(MAX_FORECAST_FOOTER_BYTES, 67_108_864);
+
+        // Single out-of-range coordinate must fail TryFrom<WeatherForecast>.
+        let mut bad_lat = base_row();
+        bad_lat.latitude = "91.0".into();
+        assert!(Forecast::try_from(bad_lat).is_err());
+        let mut bad_lon = base_row();
+        bad_lon.longitude = "181.0".into();
+        assert!(Forecast::try_from(bad_lon).is_err());
+
+        // Dwml -> WeatherForecast preserves provenance.location.
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let city_weather = CityWeather {
+            city_data: [("KORD".into(), sample_station("KORD", "41.98", "-87.90"))].into(),
+        };
+        let lookup = StationLookup::new(&city_weather, &logger);
+        let dwml: Dwml = crate::parse_xml(include_str!("testdata/dwml.xml")).unwrap();
+        let assigned = lookup.assign(dwml);
+        assert_eq!(
+            assigned.data.location[0].station_id.as_deref(),
+            Some("KORD")
+        );
+        let by_station: HashMap<String, Vec<WeatherForecast>> = assigned.try_into().unwrap();
+        assert_eq!(by_station["KORD"][0].provenance.location, "point1");
+
+        // ForecastReport::coverage
+        let zero = ForecastReport {
+            expected_stations: 0,
+            written_stations: 0,
+            rows: 0,
+            failed_batches: 0,
+        };
+        assert_eq!(zero.coverage(), 1.0);
+        let partial = ForecastReport {
+            expected_stations: 4,
+            written_stations: 3,
+            rows: 10,
+            failed_batches: 1,
+        };
+        assert_eq!(partial.coverage(), 0.75);
+
+        // get_url
+        let url = get_url(&city_weather).unwrap();
+        assert!(url.starts_with(
+            "https://graphical.weather.gov/xml/sample_products/browser_interface/ndfdXMLclient.php?listLatLon=41.98,-87.90"
+        ));
+        assert!(url.contains("&product=time-series&begin="));
+
+        // is_retriable_forecast_error
+        assert!(!is_retriable_forecast_error(&crate::FetchError::TooLarge {
+            url: "u".into(),
+            limit: 1,
+        }));
+        assert!(is_retriable_forecast_error(&crate::FetchError::Body {
+            url: "u".into(),
+            source: std::io::Error::other("eof"),
+        }));
+        assert!(is_retriable_forecast_error(&crate::FetchError::Status {
+            url: "u".into(),
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        }));
+        assert!(!is_retriable_forecast_error(&crate::FetchError::Status {
+            url: "u".into(),
+            status: reqwest::StatusCode::BAD_REQUEST,
+        }));
+        assert!(is_retriable_forecast_error(&crate::FetchError::Status {
+            url: "u".into(),
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+        }));
+        assert!(is_retriable_forecast_error(&crate::FetchError::Status {
+            url: "u".into(),
+            status: reqwest::StatusCode::REQUEST_TIMEOUT,
+        }));
+    }
+
+    #[test]
+    fn add_native_value_checks_units_celsius_bounds_and_min_max_ordering() {
+        let range = sample_range();
+        let reading = |reading_type, units, val: &str| DataReading {
+            reading_type,
+            units,
+            value: vec![val.into()],
+            ..Default::default()
+        };
+
+        // Matching F max/min plus wind on same row produces no problems.
+        let mut row = base_row();
+        add_native_value(&mut row, &range, &reading(Sustained, Units::Knots, "10"), 0).unwrap();
+        add_native_value(
+            &mut row,
+            &range,
+            &reading(Maximum, Units::Fahrenheit, "60"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut row,
+            &range,
+            &reading(Minimum, Units::Fahrenheit, "50"),
+            0,
+        )
+        .unwrap();
+        assert!(
+            row.provenance.problems.is_empty(),
+            "{:?}",
+            row.provenance.problems
+        );
+
+        // Equal min == max is valid for both temperature and relative humidity.
+        let mut eq_row = base_row();
+        add_native_value(
+            &mut eq_row,
+            &range,
+            &reading(Maximum, Units::Fahrenheit, "55"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut eq_row,
+            &range,
+            &reading(Minimum, Units::Fahrenheit, "55"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut eq_row,
+            &range,
+            &reading(MaximumRelative, Units::Percent, "50"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut eq_row,
+            &range,
+            &reading(MinimumRelative, Units::Percent, "50"),
+            0,
+        )
+        .unwrap();
+        assert!(
+            eq_row.provenance.problems.is_empty(),
+            "{:?}",
+            eq_row.provenance.problems
+        );
+
+        // min > max triggers problems for both temperature and humidity; bad humidity units fail.
+        let mut inverted = base_row();
+        add_native_value(
+            &mut inverted,
+            &range,
+            &reading(Maximum, Units::Fahrenheit, "60"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut inverted,
+            &range,
+            &reading(Minimum, Units::Fahrenheit, "65"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut inverted,
+            &range,
+            &reading(MaximumRelative, Units::Percent, "70"),
+            0,
+        )
+        .unwrap();
+        add_native_value(
+            &mut inverted,
+            &range,
+            &reading(MinimumRelative, Units::Percent, "80"),
+            0,
+        )
+        .unwrap();
+        assert!(
+            inverted
+                .provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("minimum temperature exceeds maximum"))
+        );
+        assert!(
+            inverted
+                .provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("minimum humidity exceeds maximum"))
+        );
+
+        let mut bad_hum_units = base_row();
+        add_native_value(
+            &mut bad_hum_units,
+            &range,
+            &reading(MaximumRelative, Units::Fahrenheit, "50"),
+            0,
+        )
+        .unwrap();
+        assert!(
+            bad_hum_units
+                .provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("unsupported relative_humidity_max units"))
+        );
+
+        // Celsius bounds: 20 C valid (kills -100 -> +100), 70 C invalid (kills F-guard -> true).
+        let mut c_ok = base_row();
+        add_native_value(
+            &mut c_ok,
+            &range,
+            &reading(Maximum, Units::Celcius, "20"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(c_ok.max_temp, Some(20));
+        assert!(c_ok.provenance.problems.is_empty());
+
+        let mut c_high = base_row();
+        add_native_value(
+            &mut c_high,
+            &range,
+            &reading(Maximum, Units::Celcius, "70"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(c_high.max_temp, None);
+        assert!(
+            c_high
+                .provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("invalid max_temp value"))
+        );
+    }
+
+    #[tokio::test]
+    async fn write_forecast_batches_cap_and_fetch_batch_clock_and_non_retriable_status() {
+        use tokio::net::TcpListener;
+
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let limiter = Arc::new(tokio::sync::Mutex::new(crate::RateLimiter::new(
+            20,
+            StdDuration::from_secs(1),
+        )));
+        let fetcher = Arc::new(XmlFetcher::new(logger.clone(), "test", limiter).unwrap());
+        let service = ForecastService::new(logger.clone(), fetcher);
+
+        // 0 stations succeeds; > MAX_FORECAST_BATCHES fails before network.
+        let dir = tempfile::tempdir().unwrap();
+        let empty = CityWeather {
+            city_data: HashMap::new(),
+        };
+        let empty_report = service
+            .get_forecasts_to_file(&empty, dir.path().join("empty.parquet").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(empty_report.expected_stations, 0);
+
+        let too_many = CityWeather {
+            city_data: (0..(MAX_FORECAST_BATCHES * STATIONS_PER_REQUEST + 1))
+                .map(|i| {
+                    let id = format!("K{i:05}");
+                    (id.clone(), sample_station(&id, "41.98", "-87.90"))
+                })
+                .collect(),
+        };
+        assert!(
+            service
+                .get_forecasts_to_file(&too_many, dir.path().join("cap.parquet").to_str().unwrap())
+                .await
+                .is_err()
+        );
+
+        let single_city = CityWeather {
+            city_data: [("KORD".into(), sample_station("KORD", "41.98", "-87.90"))].into(),
+        };
+        let lookup = StationLookup::new(&single_city, &logger);
+
+        let serve_xml = |status_line: &'static str, body: String| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/ndfd", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = socket.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+            (url, handle)
+        };
+
+        // Non-retriable 400 fails immediately without waiting 5s.
+        let (bad_url, bad_server) = serve_xml("400 Bad Request", "bad".into()).await;
+        let bad_res = tokio::time::timeout(
+            StdDuration::from_secs(1),
+            service.fetch_batch(&bad_url, &lookup),
+        )
+        .await
+        .expect("400 must not retry");
+        assert!(bad_res.is_err());
+        bad_server.await.unwrap();
+
+        // Current creation-date has no clock-skew problem; +20m creation-date flags skew.
+        let template = include_str!("testdata/dwml.xml");
+        let now_str = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+        let future_str = (OffsetDateTime::now_utc() + Duration::minutes(20))
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&Rfc3339)
+            .unwrap();
+
+        let (now_url, now_server) =
+            serve_xml("200 OK", template.replace("2026-09-17T00:12:38Z", &now_str)).await;
+        let now_batch = service.fetch_batch(&now_url, &lookup).await.unwrap();
+        assert!(now_batch.rows["KORD"].iter().all(|row| {
+            !row.provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("ten minutes"))
+        }));
+        now_server.await.unwrap();
+
+        let (future_url, future_server) = serve_xml(
+            "200 OK",
+            template.replace("2026-09-17T00:12:38Z", &future_str),
+        )
+        .await;
+        let future_batch = service.fetch_batch(&future_url, &lookup).await.unwrap();
+        assert!(future_batch.rows["KORD"].iter().all(|row| {
+            row.provenance
+                .problems
+                .iter()
+                .any(|p| p.contains("ten minutes"))
+        }));
+        future_server.await.unwrap();
+    }
+}

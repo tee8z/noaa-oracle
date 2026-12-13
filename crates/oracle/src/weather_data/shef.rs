@@ -623,4 +623,405 @@ mod tests {
             Err(Error::Query(_))
         ));
     }
+
+    fn archive_with(raw: &[u8], url: &str, compression: flate2::Compression) -> (String, Value) {
+        let hash = Sha256::digest(raw)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), compression);
+        gzip.write_all(raw).unwrap();
+        (
+            hash,
+            json!({
+                "source_url": url,
+                "received_at": "2026-09-27T07:00:00Z",
+                "encoding": "gzip+base64",
+                "body": STANDARD.encode(gzip.finish().unwrap())
+            }),
+        )
+    }
+
+    #[test]
+    fn body_enforces_encoding_url_hash_and_exact_size_limits() {
+        let url = "https://api.weather.gov/products/458b17e0-d6d0-401a-9ddd-436d4fb0b137";
+        let (hash, doc_val) = archive("hello", url);
+        let good: Document = serde_json::from_value(doc_val).unwrap();
+        assert_eq!(body(&good, &hash, url).as_deref(), Some("hello"));
+
+        let bad_enc = Document {
+            encoding: "plain".into(),
+            source_url: good.source_url.clone(),
+            received_at: good.received_at.clone(),
+            body: good.body.clone(),
+        };
+        assert!(body(&bad_enc, &hash, url).is_none());
+        assert!(body(&good, &hash, "https://other.invalid/p").is_none());
+        assert!(body(&good, &"0".repeat(64), url).is_none());
+
+        // Exact MAX_BYTES succeeds; MAX_BYTES + 1 fails even with either full or truncated hash.
+        let exact_raw = vec![b'a'; MAX_BYTES as usize];
+        let (exact_hash, exact_val) = archive_with(&exact_raw, url, flate2::Compression::fast());
+        let exact_doc: Document = serde_json::from_value(exact_val).unwrap();
+        assert_eq!(
+            body(&exact_doc, &exact_hash, url).map(|s| s.len()),
+            Some(MAX_BYTES as usize)
+        );
+
+        let mut over_raw = exact_raw;
+        over_raw.push(b'a');
+        let (over_hash, over_val) = archive_with(&over_raw, url, flate2::Compression::fast());
+        let over_doc: Document = serde_json::from_value(over_val).unwrap();
+        assert!(body(&over_doc, &over_hash, url).is_none());
+        assert!(body(&over_doc, &exact_hash, url).is_none());
+
+        // Base64 length between MAX_BYTES + 2 and 2 * MAX_BYTES succeeds with stored gzip blocks.
+        let stored_raw = vec![b'a'; 6_800_000];
+        let (stored_hash, stored_val) = archive_with(&stored_raw, url, flate2::Compression::none());
+        let stored_doc: Document = serde_json::from_value(stored_val).unwrap();
+        assert!(stored_doc.body.len() > (2 + MAX_BYTES as usize));
+        assert!(stored_doc.body.len() < (2 * MAX_BYTES as usize));
+        assert_eq!(
+            body(&stored_doc, &stored_hash, url).map(|s| s.len()),
+            Some(6_800_000)
+        );
+    }
+
+    #[test]
+    fn verify_checks_cached_headers_product_fields_catalog_and_match_bounds() {
+        let base = fixture();
+        let good: Collection = serde_json::from_value(base.clone()).unwrap();
+        let mut cache = VerificationCache::default();
+        assert_eq!(verify(&good.rows[0], &good, &mut cache), Some(0.14));
+
+        // Warm cache ensures verify's own document & catalog header guards are exercised.
+        let prod_hash = base["rows"][0]["source_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let map_hash = base["rows"][0]["mapping_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (hash_key, field, bad_val) in [
+            (&prod_hash, "received_at", json!("2026-09-27T07:05:00Z")),
+            (&prod_hash, "source_url", json!("https://other.invalid/p")),
+            (&prod_hash, "encoding", json!("plain")),
+            (&map_hash, "received_at", json!("2026-09-27T07:05:00Z")),
+            (&map_hash, "source_url", json!("https://other.invalid/c")),
+            (&map_hash, "encoding", json!("plain")),
+        ] {
+            let mut mutated = base.clone();
+            mutated["sources"][hash_key][field] = bad_val;
+            let col: Collection = serde_json::from_value(mutated).unwrap();
+            assert_eq!(
+                verify(&col.rows[0], &col, &mut cache),
+                None,
+                "{hash_key}:{field}"
+            );
+        }
+
+        // Product id, productCode, and issuanceTime mismatches must be rejected.
+        let url = "https://api.weather.gov/products/458b17e0-d6d0-401a-9ddd-436d4fb0b137";
+        for (field, bad_val) in [
+            ("id", json!("11111111-1111-1111-1111-111111111111")),
+            ("productCode", json!("RR6")),
+            ("issuanceTime", json!("2026-09-27T06:05:00+00:00")),
+        ] {
+            let mut prod_json: Value = serde_json::from_str(PRODUCT).unwrap();
+            prod_json[field] = bad_val;
+            let (new_hash, new_doc) = archive(&prod_json.to_string(), url);
+            let mut mutated = base.clone();
+            mutated["rows"][0]["source_sha256"] = json!(new_hash.clone());
+            mutated["sources"]
+                .as_object_mut()
+                .unwrap()
+                .insert(new_hash, new_doc);
+            let col: Collection = serde_json::from_value(mutated).unwrap();
+            assert_eq!(
+                verify(&col.rows[0], &col, &mut VerificationCache::default()),
+                None,
+                "{field}"
+            );
+        }
+
+        // Row start/end mismatches (direct verify bypasses decode's 1h guard).
+        for (field, bad_val) in [
+            ("start", json!("2026-09-27T04:00:00Z")),
+            ("end", json!("2026-09-27T07:00:00Z")),
+        ] {
+            let mut mutated = base.clone();
+            mutated["rows"][0][field] = bad_val;
+            let col: Collection = serde_json::from_value(mutated).unwrap();
+            assert_eq!(verify(&col.rows[0], &col, &mut cache), None, "{field}");
+        }
+
+        // Base64 length between MAX_BYTES + 2 and 2 * MAX_BYTES passes both product and catalog guards.
+        let mut padded_prod = PRODUCT.as_bytes().to_vec();
+        padded_prod.resize(6_800_000, b' ');
+        let mut padded_cat = CATALOG.as_bytes().to_vec();
+        padded_cat.resize(6_800_000, b' ');
+        let (p_hash, p_doc) = archive_with(&padded_prod, url, flate2::Compression::none());
+        let (c_hash, c_doc) = archive_with(&padded_cat, CATALOG_URL, flate2::Compression::none());
+        let mut large = base;
+        large["rows"][0]["source_sha256"] = json!(p_hash.clone());
+        large["rows"][0]["mapping_sha256"] = json!(c_hash.clone());
+        large["sources"] = json!({ p_hash: p_doc, c_hash: c_doc });
+        let large_col: Collection = serde_json::from_value(large).unwrap();
+        assert_eq!(
+            verify(
+                &large_col.rows[0],
+                &large_col,
+                &mut VerificationCache::default()
+            ),
+            Some(0.14)
+        );
+    }
+
+    #[test]
+    fn decode_total_complete_total_and_recent_stations_boundaries() {
+        // requested_at == completed_at succeeds.
+        let mut eq_times = fixture();
+        eq_times["requested_at"] = json!("2026-09-27T07:00:00Z");
+        eq_times["completed_at"] = json!("2026-09-27T07:00:00Z");
+        assert_eq!(total(&[eq_times], &requirement()), Some(Some(0.14)));
+
+        // received_at > completed_at fails decode's row timestamp chain (kills all 7 &&->||).
+        let mut late_recv = fixture();
+        late_recv["requested_at"] = json!("2026-09-27T06:58:00Z");
+        late_recv["completed_at"] = json!("2026-09-27T06:59:00Z");
+        assert_eq!(total(&[late_recv], &requirement()), Some(None));
+
+        let t5 = datetime!(2026-09-27 05:00 UTC);
+        let t6 = datetime!(2026-09-27 06:00 UTC);
+        let t7 = datetime!(2026-09-27 07:00 UTC);
+        let t8 = datetime!(2026-09-27 08:00 UTC);
+        let m = |start, end, issued, received, requested, amount| Measurement {
+            start,
+            end,
+            issued,
+            received,
+            requested,
+            amount,
+        };
+
+        // Evidence::total returns Some(...) if EITHER supported OR rows contains station.
+        let sup_only = Evidence {
+            supported: ["KNYC".to_string()].into(),
+            ..Default::default()
+        };
+        assert_eq!(sup_only.total("KNYC", &requirement()), Some(None));
+
+        let rows_only = Evidence {
+            rows: [("KNYC".to_string(), vec![m(t5, t6, t6, t7, t7, Some(0.14))])].into(),
+            ..Default::default()
+        };
+        assert_eq!(rows_only.total("KNYC", &requirement()), Some(Some(0.14)));
+
+        // 2-hour window with bogus out-of-window row that has a later issued timestamp.
+        let mut two_hr_req = requirement();
+        two_hr_req.end = t7;
+        let two_hr = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![
+                    m(t5, t6, t6, t7, t7, Some(0.10)),
+                    m(t6, t7, t7, t8, t8, Some(0.20)),
+                    m(t5, t8, t8, t8, t8, Some(9.99)),
+                ],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert!((two_hr.complete_total("KNYC", &two_hr_req).unwrap() - 0.30).abs() < 1e-9);
+
+        // Newer issued wins over older issued in both orders.
+        let newer_first = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![
+                    m(t5, t6, t6 + Duration::minutes(10), t7, t7, Some(0.20)),
+                    m(t5, t6, t6, t7, t7, Some(0.10)),
+                ],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            newer_first.complete_total("KNYC", &requirement()),
+            Some(0.20)
+        );
+
+        let older_first = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![
+                    m(t5, t6, t6, t7, t7, Some(0.10)),
+                    m(t5, t6, t6 + Duration::minutes(10), t7, t7, Some(0.20)),
+                ],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            older_first.complete_total("KNYC", &requirement()),
+            Some(0.20)
+        );
+
+        // Equal issued & amount: identical duplicate keeps value; strictly newer received updates requested; equal received keeps first.
+        let stale_req = datetime!(2026-09-27 06:15 UTC);
+        let fresh_req = datetime!(2026-09-27 06:35 UTC);
+        let newer_recv = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![
+                    m(
+                        t5,
+                        t6,
+                        t6,
+                        datetime!(2026-09-27 06:20 UTC),
+                        stale_req,
+                        Some(0.14),
+                    ),
+                    m(
+                        t5,
+                        t6,
+                        t6,
+                        datetime!(2026-09-27 06:40 UTC),
+                        fresh_req,
+                        Some(0.14),
+                    ),
+                ],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            newer_recv.complete_total("KNYC", &requirement()),
+            Some(0.14)
+        );
+
+        let eq_recv = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![
+                    m(
+                        t5,
+                        t6,
+                        t6,
+                        datetime!(2026-09-27 06:40 UTC),
+                        fresh_req,
+                        Some(0.14),
+                    ),
+                    m(
+                        t5,
+                        t6,
+                        t6,
+                        datetime!(2026-09-27 06:40 UTC),
+                        stale_req,
+                        Some(0.14),
+                    ),
+                ],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(eq_recv.complete_total("KNYC", &requirement()), Some(0.14));
+
+        // Exact collected_after boundary and exact defect boundaries do not block.
+        let exact_req = requirement();
+        let boundary_ev = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![m(t5, t6, t6, t7, exact_req.collected_after, Some(0.14))],
+            )]
+            .into(),
+            defects: vec![
+                (vec!["KNYC".into()], t6, t7, t8),
+                (vec!["KNYC".into()], t5 - Duration::HOUR, t5, t8),
+                (vec!["KNYC".into()], t5, t6, exact_req.collected_after),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(boundary_ev.complete_total("KNYC", &exact_req), Some(0.14));
+
+        // Inverted window and non-finite amount return None.
+        let mut inv_req = requirement();
+        inv_req.start = t6;
+        inv_req.end = t5;
+        assert_eq!(rows_only.complete_total("KNYC", &inv_req), None);
+
+        let inf_ev = Evidence {
+            rows: [(
+                "KNYC".to_string(),
+                vec![m(t5, t6, t6, t7, t7, Some(f64::INFINITY))],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(inf_ev.complete_total("KNYC", &requirement()), None);
+
+        // recent_stations checks amount, end >= now - 3h, end <= now, received >= now - 3h.
+        let now = t8;
+        let recent_ev = Evidence {
+            rows: [
+                (
+                    "KGOOD".to_string(),
+                    vec![m(
+                        t5,
+                        t6,
+                        t6,
+                        datetime!(2026-09-27 06:30 UTC),
+                        t7,
+                        Some(0.1),
+                    )],
+                ),
+                (
+                    "KNONE".to_string(),
+                    vec![m(t5, t6, t6, datetime!(2026-09-27 06:30 UTC), t7, None)],
+                ),
+                (
+                    "KOLD".to_string(),
+                    vec![m(
+                        t5 - Duration::HOUR,
+                        t5 - Duration::SECOND,
+                        t5,
+                        datetime!(2026-09-27 06:30 UTC),
+                        t7,
+                        Some(0.1),
+                    )],
+                ),
+                (
+                    "KFUT".to_string(),
+                    vec![m(
+                        t7,
+                        t8 + Duration::SECOND,
+                        t8,
+                        t8 + Duration::SECOND,
+                        t8,
+                        Some(0.1),
+                    )],
+                ),
+                (
+                    "KSTALE".to_string(),
+                    vec![m(t5, t6, t6, t5 - Duration::SECOND, t5, Some(0.1))],
+                ),
+                (
+                    "KEDGE".to_string(),
+                    vec![m(t5 - Duration::HOUR, t5, t5, t5, t5, Some(0.1))],
+                ),
+                ("KNOW".to_string(), vec![m(t7, t8, t8, t8, t8, Some(0.1))]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let requested: Vec<String> = ["KGOOD", "KNONE", "KOLD", "KFUT", "KSTALE", "KEDGE", "KNOW"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recent_ev.recent_stations(&requested, now),
+            vec!["KGOOD".to_string(), "KEDGE".to_string(), "KNOW".to_string()]
+        );
+    }
 }

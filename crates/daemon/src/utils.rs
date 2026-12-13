@@ -1063,4 +1063,146 @@ mod tests {
             Err(FetchError::Body { .. })
         ));
     }
+
+    #[test]
+    fn size_limits_configuration_origin_rate_limiter_and_noaa_allowlist() {
+        assert_eq!(MAX_RESPONSE_BYTES, 67_108_864);
+        assert_eq!(MAX_FORECAST_XML_BYTES, 16_777_216);
+        assert_eq!(MAX_DECOMPRESSED_BYTES, 67_108_864);
+
+        let cli = Cli {
+            sleep_interval: Some(3605),
+            observation_history_hours: Some(4),
+            retention_days: Some(7),
+            s3_bucket: Some("archive-bucket".into()),
+            s3_endpoint: Some("https://s3.local".into()),
+            ..Cli::default()
+        };
+        let cfg = cli.configuration().unwrap();
+        assert_eq!(cfg.retention, Duration::from_secs(7 * 86_400));
+        let s3 = cfg.s3.unwrap();
+        assert_eq!(s3.bucket, "archive-bucket");
+        assert_eq!(s3.endpoint.as_deref(), Some("https://s3.local"));
+
+        let empty_bucket = Cli {
+            s3_bucket: Some(String::new()),
+            s3_endpoint: Some("https://s3.local".into()),
+            ..Cli::default()
+        }
+        .configuration()
+        .unwrap();
+        assert!(empty_bucket.s3.is_none());
+
+        let empty_endpoint = Cli {
+            s3_bucket: Some("archive-bucket".into()),
+            s3_endpoint: Some(String::new()),
+            ..Cli::default()
+        }
+        .configuration()
+        .unwrap();
+        assert_eq!(empty_endpoint.s3.unwrap().endpoint, None);
+
+        assert!(validate_origin("http://user@oracle.test").is_err());
+        assert!(validate_origin("http://:pass@oracle.test").is_err());
+        assert!(validate_origin("http://oracle.test/path").is_err());
+
+        let start = Instant::now();
+        let mut limiter = RateLimiter::new(1, Duration::from_secs(10));
+        limiter.last_refill = start;
+        assert!(limiter.try_take(start).is_ok());
+        // After 4s, 0.4 tokens have refilled; remaining 0.6 tokens take 6s (not 14s).
+        let wait = limiter
+            .try_take(start + Duration::from_secs(4))
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_secs(6));
+
+        let ok = Url::parse("https://aviationweather.gov/data/cache").unwrap();
+        let http = Url::parse("http://aviationweather.gov/data/cache").unwrap();
+        let with_user = Url::parse("https://user@aviationweather.gov/data").unwrap();
+        let with_pass = Url::parse("https://:pass@aviationweather.gov/data").unwrap();
+        let wrong_host = Url::parse("https://example.com/data").unwrap();
+        assert!(is_allowed_noaa_url(&ok));
+        assert!(!is_allowed_noaa_url(&http));
+        assert!(!is_allowed_noaa_url(&with_user));
+        assert!(!is_allowed_noaa_url(&with_pass));
+        assert!(!is_allowed_noaa_url(&wrong_host));
+    }
+
+    #[tokio::test]
+    async fn fetch_xml_shef_json_and_content_length_boundaries() {
+        let fetcher = test_fetcher();
+
+        // fetch_xml returns exact body
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n<xml>1</xml>"
+                .to_vec(),
+        )
+        .await;
+        assert_eq!(fetcher.fetch_xml(&url).await.unwrap(), "<xml>1</xml>");
+        server.await.unwrap();
+
+        // get() exact Content-Length == limit succeeds; > limit fails before reading body
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        )
+        .await;
+        assert_eq!(fetcher.fetch_xml_limited(&url, 4).await.unwrap(), "abcd");
+        server.await.unwrap();
+
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetcher.fetch_xml_limited(&url, 4).await,
+            Err(FetchError::TooLarge { limit: 4, .. })
+        ));
+        server.await.unwrap();
+
+        // fetch_bounded_evidence exact Content-Length == limit succeeds; > limit fails before reading body
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwxyz".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            fetcher.fetch_bounded_evidence(&url, 4).await.unwrap(),
+            (200, "wxyz".to_string())
+        );
+        server.await.unwrap();
+
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetcher.fetch_bounded_evidence(&url, 4).await,
+            Err(FetchError::TooLarge { limit: 4, .. })
+        ));
+        server.await.unwrap();
+
+        // fetch_shef_json returns status+body and enforces 8 MiB limit
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                .to_vec(),
+        )
+        .await;
+        assert_eq!(
+            fetcher.fetch_shef_json(&url).await.unwrap(),
+            (200, "{\"ok\":true}".to_string())
+        );
+        server.await.unwrap();
+
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetcher.fetch_shef_json(&url).await,
+            Err(FetchError::TooLarge {
+                limit: 8_388_608,
+                ..
+            })
+        ));
+        server.await.unwrap();
+    }
 }

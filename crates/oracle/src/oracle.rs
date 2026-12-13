@@ -2112,4 +2112,606 @@ mod tests {
             Step::SettleWithoutEntries
         );
     }
+
+    struct StubSource {
+        planned: Mutex<Vec<PlannedBaseline>>,
+        fail_baseline_unavailable: std::sync::atomic::AtomicBool,
+    }
+
+    impl StubSource {
+        fn new() -> Self {
+            Self {
+                planned: Mutex::new(Vec::new()),
+                fail_baseline_unavailable: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutcomeSource for StubSource {
+        fn id(&self) -> crate::sources::SourceId {
+            crate::sources::SourceId::new("stub")
+        }
+
+        fn metrics(&self) -> &'static [crate::sources::Metric] {
+            &[
+                crate::sources::Metric {
+                    id: "m1",
+                    par: crate::sources::ParRule::Exact,
+                    calibrated: true,
+                },
+                crate::sources::Metric {
+                    id: "m2",
+                    par: crate::sources::ParRule::Exact,
+                    calibrated: true,
+                },
+            ]
+        }
+
+        fn validate_target(&self, _target: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        async fn line_targets(&self) -> Result<Vec<String>, SourceError> {
+            Ok(vec!["KAAA".into(), "KBBB".into()])
+        }
+
+        async fn readings(
+            &self,
+            window: ObservationWindow,
+            targets: &[String],
+        ) -> Result<Vec<Reading>, SourceError> {
+            if self
+                .fail_baseline_unavailable
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SourceError::BaselineUnavailable("KAAA/m1".into()));
+            }
+            let day = window.start.unix_timestamp() / 86_400;
+            let mut out = Vec::new();
+            for target in targets {
+                for metric in ["m1", "m2"] {
+                    out.push(Reading {
+                        target: target.clone(),
+                        metric: metric.into(),
+                        baseline: Some(70.0),
+                        observed: Some(70.0 + ((day % 5) as f64 - 2.0)),
+                    });
+                }
+            }
+            Ok(out)
+        }
+
+        async fn settlement_readings(
+            &self,
+            window: ObservationWindow,
+            targets: &[String],
+            _required_collected_after: OffsetDateTime,
+            _metrics: &[String],
+        ) -> Result<Vec<Reading>, SourceError> {
+            self.readings(window, targets).await
+        }
+
+        async fn planned_baselines(
+            &self,
+            _window: ObservationWindow,
+            _targets: &[String],
+        ) -> Result<Vec<PlannedBaseline>, SourceError> {
+            Ok(self.planned.lock().unwrap().clone())
+        }
+    }
+
+    fn test_line(target: &str, metric: &str, lower: f64, upper: f64) -> Line {
+        Line {
+            target: target.into(),
+            metric: metric.into(),
+            lower,
+            upper,
+            level: lines::LineLevel::Station,
+            window_hours: 24,
+            windows: 10,
+            over: 3,
+            par: 4,
+            under: 3,
+            first_window: START - Duration::days(10),
+            last_window: START - Duration::days(1),
+            fitted_at: START,
+        }
+    }
+
+    #[test]
+    fn validate_lines_and_settlement_readings_reject_missing_entries() {
+        let mut lines_event = event(2);
+        lines_event.scoring_rules = ScoringRules::Lines;
+        lines_event.locations = vec!["KAAA".into()];
+        lines_event.metrics = vec!["m1".into()];
+        let good_line = test_line("KAAA", "m1", -1.0, 1.0);
+        // Single-target lines event checks target == line.target (kills == -> !=).
+        assert!(validate_lines(&lines_event, &[good_line]).is_ok());
+        // Missing line fails (kills -> Ok(())).
+        assert!(matches!(
+            validate_lines(&lines_event, &[]),
+            Err(SourceError::SettlementBlocked(_))
+        ));
+
+        // validate_settlement_readings: single match with missing baseline fails (kills || -> &&).
+        let bad_baseline = [Reading {
+            target: "KAAA".into(),
+            metric: "m1".into(),
+            baseline: None,
+            observed: Some(70.0),
+        }];
+        assert!(matches!(
+            validate_settlement_readings(&lines_event, &bad_baseline),
+            Err(SourceError::SettlementBlocked(_))
+        ));
+        let ok_reading = [Reading {
+            target: "KAAA".into(),
+            metric: "m1".into(),
+            baseline: Some(70.0),
+            observed: Some(72.0),
+        }];
+        assert!(validate_settlement_readings(&lines_event, &ok_reading).is_ok());
+    }
+
+    #[tokio::test]
+    async fn oracle_key_check_publication_line_pass_baselines_and_etl_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+
+        let now = Arc::new(Mutex::new(datetime!(2030-01-10 12:00 UTC)));
+        let clock: Clock = {
+            let now = now.clone();
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let source = Arc::new(StubSource::new());
+        let sources = Sources::new(source.clone(), []);
+        let key_path = dir.path().join("oracle.pem");
+
+        // Opening twice with the same key succeeds (kills stored != own_key -> true);
+        // opening with a different key fails with KeyMismatch.
+        let oracle = Oracle::new(db.clone(), sources.clone(), &key_path, clock.clone())
+            .await
+            .unwrap();
+        assert!(
+            Oracle::new(db.clone(), sources.clone(), &key_path, clock.clone())
+                .await
+                .is_ok()
+        );
+        let other_key = dir.path().join("other.pem");
+        assert!(matches!(
+            Oracle::new(db.clone(), sources.clone(), &other_key, clock.clone()).await,
+            Err(Error::KeyMismatch { .. })
+        ));
+
+        // with_publication rejects own key and accepts a separate key; publication() returns Some.
+        let own_nostr = NostrPublicKey::from_byte_array(oracle.key.x_only_public_key().serialize());
+        let same_pub = Publication {
+            relays: vec!["wss://relay.example.com".into()],
+            public_key: own_nostr,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        let oracle = match oracle.with_publication(same_pub) {
+            Err(Error::SharedPublishingKey) => {
+                Oracle::new(db.clone(), sources.clone(), &key_path, clock.clone())
+                    .await
+                    .unwrap()
+            }
+            Ok(_) => panic!("must reject shared publishing key"),
+            Err(other) => panic!("unexpected error: {other}"),
+        };
+        let relays = vec!["wss://relay.example.com".into()];
+        let pub_keys = nostr::key::Keys::generate();
+        let mut oracle = oracle
+            .with_publication(Publication {
+                relays: relays.clone(),
+                public_key: pub_keys.public_key(),
+                wake: Arc::new(tokio::sync::Notify::new()),
+            })
+            .unwrap();
+        assert_eq!(oracle.publication().unwrap().relays, relays);
+
+        // run_line_pass accumulates windows, pairs, and lines across sources.
+        oracle.lines = LineSettings {
+            lookback_days: 5,
+            min_windows: 3,
+            window_hours: vec![24],
+            settle_after: Duration::hours(3),
+            windows_per_pass: 4,
+            targets_per_query: 10,
+        };
+        let line_pass = oracle.run_line_pass().await;
+        assert_eq!(line_pass.windows, 4);
+        assert_eq!(line_pass.pairs, 16);
+        assert!(line_pass.lines >= 4);
+
+        // require_baselines rejects event creation when a scored pair has no baseline.
+        let coord = nostr::key::Keys::generate();
+        let base_start = datetime!(2030-01-11 00:00 UTC);
+        let make_create = |start: OffsetDateTime, rules: Option<ScoringRules>| CreateEvent {
+            id: Uuid::now_v7(),
+            start_observation_date: start,
+            end_observation_date: start + Duration::hours(24),
+            signing_date: start + Duration::hours(26),
+            source: Some("stub".into()),
+            locations: vec!["KAAA".into()],
+            number_of_values_per_entry: 1,
+            total_allowed_entries: 2,
+            number_of_places_win: 1,
+            scoring_fields: Some(vec!["m1".into()]),
+            unlisted: false,
+            scoring_rules: rules,
+            lines_from_event: None,
+            streak: None,
+        };
+        *source.planned.lock().unwrap() = vec![PlannedBaseline {
+            target: "KAAA".into(),
+            metric: "m1".into(),
+            value: None,
+            reason: Some("no forecast".into()),
+        }];
+        assert!(matches!(
+            oracle
+                .create_event(coord.public_key(), make_create(base_start, None))
+                .await,
+            Err(Error::InvalidEvent(EventRejection::BaselineUnavailable(_)))
+        ));
+        source.planned.lock().unwrap().clear();
+
+        // Creating an event with publication enabled queues an Announced row (kills queue_publication -> ()).
+        let created = oracle
+            .create_event(coord.public_key(), make_create(base_start, None))
+            .await
+            .unwrap();
+        assert_eq!(db.publication_backlog(&relays).await.unwrap(), 1);
+
+        // Add entries helper.
+        let add_two_entries = |ev_id: Uuid| {
+            let db = db.clone();
+            async move {
+                let mk = || crate::events::Entry {
+                    id: Uuid::now_v7(),
+                    event_id: ev_id,
+                    picks: vec![scoring::Pick {
+                        target: "KAAA".into(),
+                        metric: "m1".into(),
+                        prediction: crate::events::ValueOptions::Par,
+                        captain: false,
+                    }],
+                    score: None,
+                    base_score: None,
+                };
+                assert!(db.add_event_entries(ev_id, vec![mk(), mk()]).await.unwrap());
+            }
+        };
+
+        // Create three events for overdue_events & ETL summary testing:
+        // 1) unsettleable_ev (past signing, with entries, BASELINE_UNAVAILABLE block)
+        // 2) awaiting_ev (past signing, with entries, no block)
+        // 3) empty_overdue_ev (past signing, 0 entries)
+        // 4) future_ev (future signing, with entries)
+        let unsettleable_ev = created;
+        add_two_entries(unsettleable_ev.id).await;
+        let awaiting_ev = oracle
+            .create_event(coord.public_key(), make_create(base_start, None))
+            .await
+            .unwrap();
+        add_two_entries(awaiting_ev.id).await;
+        let _empty_overdue_ev = oracle
+            .create_event(coord.public_key(), make_create(base_start, None))
+            .await
+            .unwrap();
+        let future_ev = oracle
+            .create_event(
+                coord.public_key(),
+                make_create(base_start + Duration::days(3), None),
+            )
+            .await
+            .unwrap();
+        add_two_entries(future_ev.id).await;
+
+        let signing = unsettleable_ev.signing_date;
+        db.set_settlement_block(
+            unsettleable_ev.id,
+            SettlementBlock {
+                code: BASELINE_UNAVAILABLE.into(),
+                message: "no baseline".into(),
+                checked_at: signing,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Advance clock just past signing_date; set_latest_collection before signing_date.
+        let check_time = signing + Duration::minutes(10);
+        *now.lock().unwrap() = check_time;
+        oracle.set_latest_collection(Some(signing - Duration::hours(1)));
+
+        // overdue_events returns ONLY overdue events with entries (unsettleable_ev and awaiting_ev).
+        let overdue = oracle.overdue_events().await.unwrap();
+        let overdue_ids: HashSet<Uuid> = overdue.iter().map(|e| e.id).collect();
+        assert_eq!(overdue_ids.len(), 2);
+        assert!(overdue_ids.contains(&unsettleable_ev.id));
+        assert!(overdue_ids.contains(&awaiting_ev.id));
+
+        // etl_data counts skipped_unsettleable and awaiting_collection, and notes awaiting block.
+        let summary = oracle.etl_data(1).await.unwrap();
+        assert_eq!(summary.skipped_unsettleable, 1);
+        assert_eq!(summary.awaiting_collection, 1);
+        let awaiting_block = db
+            .settlement_blocks(&[awaiting_ev.id])
+            .await
+            .unwrap()
+            .remove(&awaiting_ev.id)
+            .expect("awaiting_collection block recorded");
+        assert_eq!(awaiting_block.code, AWAITING_COLLECTION);
+
+        // note_awaiting_collection keeps an existing block at checked_at >= signing_date,
+        // and replaces one with checked_at < signing_date.
+        let awaiting_record = db.get_event(awaiting_ev.id).await.unwrap().unwrap();
+        let at_signing = SettlementBlock {
+            code: "incomplete_readings".into(),
+            message: "keep me".into(),
+            checked_at: signing,
+        };
+        db.set_settlement_block(awaiting_ev.id, at_signing.clone(), false)
+            .await
+            .unwrap();
+        oracle
+            .note_awaiting_collection(&awaiting_record, Some(&at_signing))
+            .await;
+        assert_eq!(
+            db.settlement_blocks(&[awaiting_ev.id])
+                .await
+                .unwrap()
+                .get(&awaiting_ev.id)
+                .unwrap()
+                .code,
+            "incomplete_readings"
+        );
+        let before_signing = SettlementBlock {
+            code: "incomplete_readings".into(),
+            message: "replace me".into(),
+            checked_at: signing - Duration::SECOND,
+        };
+        oracle
+            .note_awaiting_collection(&awaiting_record, Some(&before_signing))
+            .await;
+        assert_eq!(
+            db.settlement_blocks(&[awaiting_ev.id])
+                .await
+                .unwrap()
+                .get(&awaiting_ev.id)
+                .unwrap()
+                .code,
+            AWAITING_COLLECTION
+        );
+
+        // next_attempt covers every branch and boundary.
+        let target_id = Uuid::now_v7();
+        let generic_block = SettlementBlock {
+            code: "source_unavailable".into(),
+            message: "err".into(),
+            checked_at: signing,
+        };
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &awaiting_block),
+            NextAttempt::NextCollection
+        );
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::At(signing + retry_delay(1))
+        );
+        let fail_at = signing + Duration::minutes(5);
+        oracle.etl_memory().failures.insert(
+            target_id,
+            Failure {
+                count: 2,
+                at: fail_at,
+                coverage: true,
+                collection: Some(signing),
+            },
+        );
+        // Before settling deadline with collection + coverage => NextCollection.
+        *now.lock().unwrap() = signing + COLLECTION_SETTLING - Duration::SECOND;
+        oracle.set_latest_collection(Some(signing));
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::NextCollection
+        );
+        // At exact settling deadline => At(fail_at + retry_delay(2)).
+        *now.lock().unwrap() = signing + COLLECTION_SETTLING;
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::At(fail_at + retry_delay(2))
+        );
+        // After settling deadline => At(...).
+        *now.lock().unwrap() = signing + COLLECTION_SETTLING + Duration::hours(1);
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::At(fail_at + retry_delay(2))
+        );
+        // Without collection => At(...).
+        *now.lock().unwrap() = signing + Duration::minutes(10);
+        oracle.set_latest_collection(None);
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::At(fail_at + retry_delay(2))
+        );
+        // With collection but coverage == false => At(...).
+        oracle.set_latest_collection(Some(signing));
+        oracle
+            .etl_memory()
+            .failures
+            .get_mut(&target_id)
+            .unwrap()
+            .coverage = false;
+        assert_eq!(
+            oracle.next_attempt(target_id, signing, &generic_block),
+            NextAttempt::At(fail_at + retry_delay(2))
+        );
+
+        // forget_all_but drops absent ids and keeps present ones.
+        let kept_id = Uuid::now_v7();
+        {
+            let mut mem = oracle.etl_memory();
+            mem.refreshed.insert(kept_id, check_time);
+            mem.refreshed.insert(target_id, check_time);
+            mem.failures.insert(
+                kept_id,
+                Failure {
+                    count: 1,
+                    at: check_time,
+                    coverage: false,
+                    collection: None,
+                },
+            );
+        }
+        oracle.forget_all_but(&[kept_id]);
+        {
+            let mem = oracle.etl_memory();
+            assert!(mem.refreshed.contains_key(&kept_id));
+            assert!(!mem.refreshed.contains_key(&target_id));
+            assert!(mem.failures.contains_key(&kept_id));
+            assert!(!mem.failures.contains_key(&target_id));
+        }
+
+        // step_for ignores AWAITING_COLLECTION as a failure backoff, but honors other blocks.
+        *now.lock().unwrap() = signing + Duration::minutes(10);
+        oracle.set_latest_collection(Some(signing + Duration::minutes(1)));
+        let fresh_awaiting = SettlementBlock {
+            code: AWAITING_COLLECTION.into(),
+            message: "waiting".into(),
+            checked_at: signing + Duration::minutes(10),
+        };
+        let fresh_error = SettlementBlock {
+            code: "source_unavailable".into(),
+            message: "err".into(),
+            checked_at: signing + Duration::minutes(10),
+        };
+        assert_eq!(
+            oracle.step_for(&awaiting_record, Some(&fresh_awaiting)),
+            Step::Read
+        );
+        assert_eq!(
+            oracle.step_for(&awaiting_record, Some(&fresh_error)),
+            Step::SkipBackedOff
+        );
+
+        // process_event records BASELINE_UNAVAILABLE when source returns BaselineUnavailable.
+        source
+            .fail_baseline_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = oracle.process_event(awaiting_record.clone()).await;
+        assert_eq!(
+            db.settlement_blocks(&[awaiting_record.id])
+                .await
+                .unwrap()
+                .get(&awaiting_record.id)
+                .unwrap()
+                .code,
+            BASELINE_UNAVAILABLE
+        );
+        source
+            .fail_baseline_unavailable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // refresh_event with ScoringRules::Lines looks up the exact (target, metric) line.
+        // Readings on 2030-01-12 (day % 5 == 0 -> miss = -2.0? Use custom start so miss is known).
+        let lines_start = datetime!(2030-01-14 00:00 UTC);
+        // day = 2030-01-14 / 86400 -> compute exact miss from the same formula as StubSource:
+        let miss = ((lines_start.unix_timestamp() / 86_400 % 5) as f64) - 2.0;
+        let lines_ev_id = Uuid::now_v7();
+        let mut lines_new = NewEvent::build(
+            CreateEvent {
+                id: lines_ev_id,
+                start_observation_date: lines_start,
+                end_observation_date: lines_start + Duration::hours(24),
+                signing_date: lines_start + Duration::hours(26),
+                source: Some("stub".into()),
+                locations: vec!["KAAA".into(), "KBBB".into()],
+                number_of_values_per_entry: 2,
+                total_allowed_entries: 2,
+                number_of_places_win: 1,
+                scoring_fields: Some(vec!["m1".into(), "m2".into()]),
+                unlisted: false,
+                scoring_rules: Some(ScoringRules::Lines),
+                lines_from_event: None,
+                streak: None,
+            },
+            &sources,
+            &oracle.key,
+            coord.public_key(),
+        )
+        .unwrap();
+        // (KAAA, m1): miss is inside [-10, 10] -> Par; (KBBB, m1): miss is above [-10, miss - 1] -> Over.
+        lines_new.lines = vec![
+            test_line("KAAA", "m1", miss - 10.0, miss + 10.0),
+            test_line("KAAA", "m2", miss - 10.0, miss - 1.0),
+            test_line("KBBB", "m1", miss - 10.0, miss - 1.0),
+            test_line("KBBB", "m2", miss - 10.0, miss + 10.0),
+        ];
+        db.add_event(&lines_new).await.unwrap();
+        let entry1 = crate::events::Entry {
+            id: Uuid::now_v7(),
+            event_id: lines_ev_id,
+            picks: vec![
+                scoring::Pick {
+                    target: "KAAA".into(),
+                    metric: "m1".into(),
+                    prediction: crate::events::ValueOptions::Par,
+                    captain: false,
+                },
+                scoring::Pick {
+                    target: "KBBB".into(),
+                    metric: "m1".into(),
+                    prediction: crate::events::ValueOptions::Over,
+                    captain: false,
+                },
+            ],
+            score: None,
+            base_score: None,
+        };
+        let entry2 = crate::events::Entry {
+            id: Uuid::now_v7(),
+            event_id: lines_ev_id,
+            picks: vec![
+                scoring::Pick {
+                    target: "KAAA".into(),
+                    metric: "m2".into(),
+                    prediction: crate::events::ValueOptions::Under,
+                    captain: false,
+                },
+                scoring::Pick {
+                    target: "KBBB".into(),
+                    metric: "m2".into(),
+                    prediction: crate::events::ValueOptions::Under,
+                    captain: false,
+                },
+            ],
+            score: None,
+            base_score: None,
+        };
+        db.add_event_entries(lines_ev_id, vec![entry1.clone(), entry2])
+            .await
+            .unwrap();
+        *now.lock().unwrap() = lines_start + Duration::hours(12);
+        let lines_record = db.get_event(lines_ev_id).await.unwrap().unwrap();
+        oracle.refresh_event(&lines_record).await.unwrap();
+        let scored_entry1 = db
+            .event_entry(lines_ev_id, entry1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scored_entry1.base_score,
+            Some((2 * scoring::LINE_POINTS) as i64)
+        );
+
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+    }
 }

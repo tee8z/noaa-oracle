@@ -16,6 +16,7 @@ exclude_re = [
     "impl.*Debug for",
     "impl.*Display for",
     "fn fmt\\(",
+    "fn fuzz_",
 ]
 
 # Bound individual mutant test runs cleanly so infinite loops fail fast.

@@ -92,5 +92,16 @@ mod tests {
         assert!(validate_wind("23012GXXKT", Some(12), Some(230)).is_err());
         assert!(validate_wind("", None, None).is_ok());
         assert!(validate_wind("23012KT", None, None).is_err());
+        assert_eq!(
+            validate_wind("12KT", Some(12), Some(0)).unwrap_err(),
+            "malformed raw sustained-wind group"
+        );
+        assert_eq!(
+            validate_wind("é012KT", Some(12), Some(0)).unwrap_err(),
+            "malformed raw sustained-wind group"
+        );
+        assert!(validate_wind("2301234KT", Some(1234), Some(230)).is_err());
+        assert!(validate_wind("230+12KT", Some(12), Some(230)).is_err());
+        assert!(validate_wind("23012G5KT", Some(12), Some(230)).is_err());
     }
 }

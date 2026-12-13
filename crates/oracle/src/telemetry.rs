@@ -579,4 +579,159 @@ mod tests {
             10
         );
     }
+
+    #[test]
+    fn limits_bounds_number_cleaning_click_truncation_and_email_dot_check() {
+        assert_eq!(MAX_BODY_BYTES, 16_384);
+
+        // Only click's `text` field truncates to 40 chars; other click fields keep up to 200.
+        let parsed = batch(json!([
+            {"ev": "click", "page": "/", "el": "g".repeat(60), "text": "t".repeat(60)}
+        ]));
+        assert_eq!(
+            parsed.events[0].fields,
+            vec![("el", "g".repeat(60)), ("text", "t".repeat(40))]
+        );
+
+        // clean rejects |number| >= 1e15 for both Integer and Number kinds.
+        assert_eq!(clean(&json!(1e15), Kind::Integer), None);
+        assert_eq!(clean(&json!(1e15), Kind::Number), None);
+        assert_eq!(
+            clean(&json!(999_999_999_999_999.0), Kind::Integer),
+            Some("999999999999999".into())
+        );
+
+        // A dot immediately after `@` (dot == 0) is not an email.
+        assert_eq!(scrub("user@.com"), "user@.com");
+
+        // MAX_SESSIONS cap: existing sessions remain admitted, new sessions are rejected until
+        // expired sessions age out at exact SESSION_WINDOW.
+        let start = Instant::now();
+        let limits = Limits::new(start);
+        {
+            let mut state = limits.state.lock().unwrap();
+            for i in 0..MAX_SESSIONS {
+                state.sessions.insert(format!("s{i}"), (start, 1));
+            }
+        }
+        let active = start + Duration::from_secs(10);
+        assert_eq!(limits.admit("s0", 1, active), 1, "existing session passes");
+        assert_eq!(
+            limits.admit("brand-new-session", 1, active),
+            0,
+            "new session blocked at capacity"
+        );
+        assert_eq!(
+            limits.admit("brand-new-session", 1, start + SESSION_WINDOW),
+            1,
+            "sessions at exact SESSION_WINDOW are evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn telemetry_handler_counts_dropped_events_accurately() {
+        use crate::{
+            AppParts, Background, Database, FileData, WeatherData,
+            auth::AuthPolicy,
+            file_access::FileAccess,
+            oracle::{Oracle, system_clock},
+            request_context::RequestSettings,
+            sources::{NoaaWeather, Sources},
+            weather_data::WeatherAccess,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let weather_dir = dir.path().join("weather");
+        std::fs::create_dir_all(&weather_dir).unwrap();
+        let (database, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+        let file_access: Arc<dyn FileData> =
+            Arc::new(FileAccess::new(weather_dir.to_string_lossy().into_owned()));
+        let weather = WeatherAccess::with_derived_forecasts(
+            file_access.clone(),
+            &weather_dir.join("derived"),
+        );
+        let settlement_weather = Arc::new(weather.settlement_access());
+        let weather_db: Arc<dyn WeatherData> = Arc::new(weather);
+        let sources = Sources::new(Arc::new(NoaaWeather::new(settlement_weather)), []);
+        let oracle = Oracle::new(
+            database.clone(),
+            sources,
+            &dir.path().join("oracle.pem"),
+            system_clock(),
+        )
+        .await
+        .unwrap();
+        let state = Arc::new(
+            AppState::new(AppParts {
+                remote_url: "https://oracle.example.com".into(),
+                weather_dir,
+                auth: AuthPolicy::new("https://oracle.example.com", [], []),
+                file_access,
+                weather_db,
+                oracle: Arc::new(oracle),
+                database,
+                background: Background::new(),
+            })
+            .with_request_settings(RequestSettings {
+                telemetry: true,
+                ..RequestSettings::default()
+            }),
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+        // 2 accepted, 0 skipped -> 0 dropped.
+        let ok_body = Bytes::from(
+            json!({
+                "sid": SID,
+                "rid": null,
+                "events": [
+                    {"ev": "mark", "name": "a"},
+                    {"ev": "mark", "name": "b"}
+                ]
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            telemetry(State(state.clone()), headers.clone(), ok_body).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            state
+                .metrics()
+                .encode()
+                .contains("oracle_telemetry_events_dropped_total 0\n")
+        );
+
+        // 1 accepted + 2 unknown skipped -> 2 dropped.
+        let mixed_body = Bytes::from(
+            json!({
+                "sid": SID,
+                "rid": null,
+                "events": [
+                    {"ev": "mark", "name": "ok"},
+                    {"ev": "unknown_1"},
+                    {"ev": "unknown_2"}
+                ]
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            telemetry(State(state.clone()), headers, mixed_body).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            state
+                .metrics()
+                .encode()
+                .contains("oracle_telemetry_events_dropped_total 2\n")
+        );
+
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+    }
 }

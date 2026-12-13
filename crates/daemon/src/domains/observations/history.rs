@@ -528,3 +528,121 @@ fn parse_response(
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use time::macros::datetime;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn constants_unavailable_split_and_retries_boundary() {
+        assert_eq!(MAX_SOURCE_BYTES, 67_108_864);
+        assert_eq!(COLLECTION_BUDGET, StdDuration::from_secs(1200));
+
+        let started = datetime!(2026-05-01 12:00:00.5 UTC);
+        let unavail =
+            HistoryCollection::unavailable(started, &HistoryConfig::default(), "boom".into())
+                .unwrap();
+        assert_eq!(unavail.coverage.window_end, "2026-05-01T11:59:59Z");
+
+        let query = Query {
+            stations: vec!["KORD".into()],
+            start: datetime!(2026-05-01 10:00:00 UTC),
+            end: datetime!(2026-05-01 12:00:00 UTC),
+        };
+        let (left, right) = query.split().unwrap();
+        assert_eq!(left.end, datetime!(2026-05-01 11:00:00 UTC));
+        assert_eq!(right.start, datetime!(2026-05-01 11:00:00 UTC));
+
+        // query.start == start must be excluded (< start, not <= start).
+        let window_start = datetime!(2026-05-01 08:00:00 UTC);
+        let window_end = datetime!(2026-05-01 12:00:00 UTC);
+        let at_start = HistoryQuery {
+            stations: vec!["KORD".into()],
+            start: window_start,
+            end: window_end,
+        };
+        let kept = retries(
+            vec![at_start],
+            &["KORD".to_string()],
+            25,
+            window_start,
+            window_end,
+        );
+        assert!(kept.is_empty());
+    }
+
+    struct TimingFetcher {
+        timestamps: Mutex<Vec<tokio::time::Instant>>,
+    }
+
+    #[async_trait]
+    impl HistoryFetcher for TimingFetcher {
+        async fn request(&self, _url: &str) -> Result<(u16, String)> {
+            self.timestamps
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            Ok((204, String::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_spaces_consecutive_requests_forward() {
+        let fetcher = TimingFetcher {
+            timestamps: Mutex::new(Vec::new()),
+        };
+        let config = HistoryConfig {
+            hours: 1,
+            batch_size: 1,
+        };
+        let _ = collect(
+            &fetcher,
+            vec!["KAAA".into(), "KBBB".into()],
+            datetime!(2026-05-01 12:00:01 UTC),
+            &config,
+            Vec::new(),
+            StdDuration::from_millis(80),
+            StdDuration::from_secs(5),
+            10,
+        )
+        .await
+        .unwrap();
+        let times = fetcher.timestamps.lock().unwrap();
+        assert_eq!(times.len(), 2);
+        assert!(times[1].saturating_duration_since(times[0]) >= StdDuration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn xml_fetcher_history_request_returns_status_and_body() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/metar", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await;
+        });
+        let limiter = Arc::new(tokio::sync::Mutex::new(crate::RateLimiter::new(
+            5,
+            StdDuration::from_secs(1),
+        )));
+        let fetcher = XmlFetcher::new(
+            slog::Logger::root(slog::Discard, slog::o!()),
+            "test",
+            limiter,
+        )
+        .unwrap();
+        let reply = HistoryFetcher::request(&fetcher, &url).await.unwrap();
+        assert_eq!(reply, (200, "hello".to_string()));
+        server.await.unwrap();
+    }
+}

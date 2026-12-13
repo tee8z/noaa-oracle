@@ -104,3 +104,151 @@ async fn publish(directory: &FsPath, target: &FsPath, body: &[u8]) -> io::Result
 fn reject(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AppParts, Background, Database, FileData, WeatherData,
+        auth::{AuthPolicy, Signed},
+        file_access::FileAccess,
+        oracle::{Oracle, system_clock},
+        sources::{NoaaWeather, Sources},
+        weather_data::WeatherAccess,
+    };
+    use axum::body::Bytes;
+    use nostr::key::Keys;
+    use tokio_util::sync::CancellationToken;
+
+    async fn test_state(
+        dir: &tempfile::TempDir,
+        weather_dir: std::path::PathBuf,
+    ) -> (
+        Arc<AppState>,
+        Background,
+        CancellationToken,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (database, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+        let file_access: Arc<dyn FileData> =
+            Arc::new(FileAccess::new(weather_dir.to_string_lossy().into_owned()));
+        let weather =
+            WeatherAccess::with_derived_forecasts(file_access.clone(), &dir.path().join("derived"));
+        let settlement_weather = Arc::new(weather.settlement_access());
+        let weather_db: Arc<dyn WeatherData> = Arc::new(weather);
+        let sources = Sources::new(Arc::new(NoaaWeather::new(settlement_weather)), []);
+        let oracle = Oracle::new(
+            database.clone(),
+            sources,
+            &dir.path().join("oracle.pem"),
+            system_clock(),
+        )
+        .await
+        .unwrap();
+        let background = Background::new();
+        let state = Arc::new(AppState::new(AppParts {
+            remote_url: "https://oracle.example.com".into(),
+            weather_dir,
+            auth: AuthPolicy::new("https://oracle.example.com", [], []),
+            file_access,
+            weather_db,
+            oracle: Arc::new(oracle),
+            database,
+            background: background.clone(),
+        }));
+        (state, background, shutdown, writer)
+    }
+
+    fn signed_body(body: &'static [u8]) -> SignedUploader {
+        SignedUploader(Signed {
+            pubkey: Keys::generate().public_key(),
+            body: Bytes::from_static(body),
+        })
+    }
+
+    #[tokio::test]
+    async fn upload_validates_parquet_magic_length_and_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let weather_dir = dir.path().join("weather");
+        std::fs::create_dir_all(&weather_dir).unwrap();
+        let (state, background, shutdown, writer) = test_state(&dir, weather_dir).await;
+
+        let name = "observations_2026-01-21T10:00:00Z.parquet";
+        // Short 4-byte "PAR1" starts & ends with PAR1 but len < 8 (kills < -> ==, * -> /, || -> &&).
+        assert_eq!(
+            upload(
+                State(state.clone()),
+                Path(name.into()),
+                signed_body(b"PAR1")
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // 8-byte bad prefix or bad suffix individually rejected (kills || -> &&).
+        assert_eq!(
+            upload(
+                State(state.clone()),
+                Path(name.into()),
+                signed_body(b"XXXXPAR1")
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            upload(
+                State(state.clone()),
+                Path(name.into()),
+                signed_body(b"PAR1XXXX")
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Exact 8-byte "PAR1PAR1" is accepted (kills < -> <= and < -> ==).
+        assert_eq!(
+            upload(
+                State(state.clone()),
+                Path(name.into()),
+                signed_body(b"PAR1PAR1")
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        // Re-uploading the same file returns 409 Conflict.
+        assert_eq!(
+            upload(
+                State(state.clone()),
+                Path(name.into()),
+                signed_body(b"PAR1PAR1")
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        background.stop().await;
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+
+        // Non-AlreadyExists IO error returns 500 Internal Server Error, not 409 Conflict.
+        let dir2 = tempfile::tempdir().unwrap();
+        let blocker = dir2.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let (state2, background2, shutdown2, writer2) =
+            test_state(&dir2, blocker.join("weather")).await;
+        assert_eq!(
+            upload(State(state2), Path(name.into()), signed_body(b"PAR1PAR1"))
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        background2.stop().await;
+        shutdown2.cancel();
+        writer2.await.unwrap().unwrap();
+    }
+}

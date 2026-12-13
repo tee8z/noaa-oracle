@@ -588,6 +588,7 @@ mod tests {
             .unwrap();
         assert_eq!(value, 7, "kept values are not rebuilt");
         assert_eq!(kept.len(), 1);
+        assert_eq!(kept.bytes(), 8);
     }
 
     #[tokio::test]
@@ -713,5 +714,26 @@ mod tests {
             .unwrap();
         assert_eq!(value, 5, "kept after the timeout");
         assert_eq!(heavy.free_turns(), HEAVY_TURNS as usize);
+    }
+
+    #[tokio::test]
+    async fn stale_values_at_or_past_max_stale_rebuild_synchronously() {
+        let heavy = Arc::new(HeavyWork::new());
+        let kept = Arc::new(Kept::new(8, KEPT_FOR, 1024, Duration::ZERO, |_, _| 8));
+        // Future `built` guarantees `built.elapsed() == Duration::ZERO == max_stale`.
+        lock(&kept.values).insert_sized(
+            "KORD",
+            (Instant::now() + Duration::from_secs(60), 1),
+            0,
+            8,
+        );
+        let value = kept
+            .get(&heavy, Turns::One, "KORD", 1, || async { Ok(2) })
+            .await
+            .unwrap();
+        assert_eq!(
+            value, 2,
+            "elapsed == max_stale must not serve the stale value"
+        );
     }
 }

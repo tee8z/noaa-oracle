@@ -675,4 +675,153 @@ mod tests {
         assert!(plan.folds.is_empty());
         assert_eq!(plan.files, vec![file.to_string()]);
     }
+
+    #[test]
+    fn source_outside_fold_all_extension_and_prune_boundaries() {
+        assert_eq!(RETIRED, Duration::from_secs(600));
+
+        let t0 = time::macros::datetime!(2026-10-08 00:00 UTC);
+        let t1 = time::macros::datetime!(2026-10-08 02:00 UTC);
+        let t2 = time::macros::datetime!(2026-10-08 04:00 UTC);
+        let t3 = time::macros::datetime!(2026-10-08 06:00 UTC);
+        let src = Source {
+            name: "f".into(),
+            first_issue: Some(t1),
+            last_issue: Some(t2),
+        };
+        assert!(!src.outside((t2, t3)));
+        assert!(!src.outside((t0, t1)));
+        assert!(src.outside((t2 + time::Duration::SECOND, t3)));
+        assert!(src.outside((t0, t1 - time::Duration::SECOND)));
+
+        // Build two tiny valid derived copies and fold them.
+        let dir = tempfile::tempdir().unwrap();
+        let derived_dir = dir.path().join("derived");
+        let derived = super::super::derived::DerivedForecasts::new(&derived_dir);
+        let folds = Folds::new(&derived_dir);
+        let conn = open_connection().unwrap();
+
+        let make_copy = |name: &str, issued: &str| {
+            let file = ParquetFileName::parse(name).unwrap();
+            let raw = dir.path().join(name);
+            conn.execute_batch(&format!(
+                "COPY (SELECT 'KDEN' AS station_id, '2026-10-08T00:00:00Z' AS begin_time,
+                              '2026-10-08T12:00:00Z' AS end_time, '{issued}' AS generated_at)
+                 TO '{}' (FORMAT PARQUET)",
+                raw.display()
+            ))
+            .unwrap();
+            assert_eq!(
+                derived.copy(&file, &raw.to_string_lossy()).unwrap(),
+                super::super::derived::Copied::Made
+            );
+            let copy = derived.existing(&file).unwrap();
+            (file, copy)
+        };
+
+        let (file1, copy1) = make_copy(
+            "forecasts_2026-10-08T01:00:00Z.parquet",
+            "2026-10-08T00:30:00Z",
+        );
+        let (file2, copy2) = make_copy(
+            "forecasts_2026-10-08T02:00:00Z.parquet",
+            "2026-10-08T01:30:00Z",
+        );
+
+        assert_eq!(
+            folds.fold_all(&[(file1.clone(), copy1.clone())]).unwrap(),
+            2
+        );
+        assert_eq!(folds.fold_all(&[(file1.clone(), copy1)]).unwrap(), 0);
+
+        // Extending an existing day fold uses only added paths + previous fold and touches old mtime.
+        let day_span = Span::day(&file1);
+        let prev_manifest = folds.manifest(day_span).unwrap();
+        let prev_path = folds.root.join(&prev_manifest.file);
+        fs::File::open(&prev_path)
+            .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(3600)))
+            .unwrap();
+
+        assert!(
+            folds
+                .fold(
+                    day_span,
+                    vec![
+                        (file1.to_string(), "/nonexistent/copy1.parquet".into()),
+                        (file2.to_string(), copy2),
+                    ]
+                )
+                .unwrap()
+        );
+        let prev_age = fs::metadata(&prev_path)
+            .and_then(|m| m.modified())
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(prev_age < Duration::from_secs(60));
+
+        // Prune boundary tests.
+        let prune_dir = tempfile::tempdir().unwrap();
+        let prune_folds = Folds::new(&prune_dir.path().join("derived"));
+        fs::create_dir_all(&prune_folds.root).unwrap();
+        let set_age = |path: &Path, by: Duration| {
+            fs::File::open(path)
+                .and_then(|f| f.set_modified(SystemTime::now() - by))
+                .unwrap();
+        };
+        let write_manifest = |name: &str, target: &str| {
+            let m = Manifest {
+                file: target.into(),
+                sources: vec![],
+            };
+            fs::write(prune_folds.root.join(name), serde_json::to_vec(&m).unwrap()).unwrap();
+        };
+
+        let hidden_json = prune_folds.root.join(".hidden.json");
+        fs::write(&hidden_json, b"{}").unwrap();
+        write_manifest("2026-10-07.json", "2026-10-07-old.parquet");
+        write_manifest("2026-10-08.json", "2026-10-08-cur.parquet");
+        write_manifest("2026-10-09.json", "2026-10-09-cur.parquet");
+
+        let old_day_pq = prune_folds.root.join("2026-10-07-old.parquet");
+        let cur_pq = prune_folds.root.join("2026-10-08-cur.parquet");
+        let ret_fresh = prune_folds.root.join("2026-10-08-retfresh.parquet");
+        let ret_old = prune_folds.root.join("2026-10-08-retold.parquet");
+        let keep_note = prune_folds.root.join("keep_old.note");
+        let fresh_tmp = prune_folds.root.join(".fresh.tmp");
+        let old_tmp = prune_folds.root.join(".old.tmp");
+        for f in [
+            &old_day_pq,
+            &cur_pq,
+            &ret_fresh,
+            &ret_old,
+            &keep_note,
+            &fresh_tmp,
+            &old_tmp,
+        ] {
+            fs::write(f, b"x").unwrap();
+        }
+        set_age(&cur_pq, Duration::from_secs(7200));
+        set_age(&ret_fresh, Duration::from_secs(300));
+        set_age(&ret_old, Duration::from_secs(1200));
+        set_age(&keep_note, Duration::from_secs(7200));
+        set_age(&fresh_tmp, Duration::from_secs(1800));
+        set_age(&old_tmp, Duration::from_secs(7200));
+
+        prune_folds
+            .prune(time::macros::date!(2026 - 10 - 08))
+            .unwrap();
+
+        assert!(hidden_json.exists());
+        assert!(!prune_folds.root.join("2026-10-07.json").exists());
+        assert!(prune_folds.root.join("2026-10-08.json").exists());
+        assert!(prune_folds.root.join("2026-10-09.json").exists());
+        assert!(!old_day_pq.exists());
+        assert!(cur_pq.exists());
+        assert!(ret_fresh.exists());
+        assert!(!ret_old.exists());
+        assert!(keep_note.exists());
+        assert!(fresh_tmp.exists());
+        assert!(!old_tmp.exists());
+    }
 }

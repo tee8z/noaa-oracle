@@ -445,4 +445,231 @@ mod tests {
             Err(Error::Query(_))
         ));
     }
+
+    #[test]
+    fn verify_receipts_enforces_all_schema_hash_response_timestamp_and_defect_bounds() {
+        let good = batch(
+            "2026-01-17T00:00:00Z",
+            "2026-01-17T06:00:00Z",
+            "2026-01-17T06:16:00Z",
+        );
+
+        // Empty stations or inverted requirement window must fail even with covering receipts.
+        let mut empty_stations = requirement();
+        empty_stations.stations.clear();
+        assert!(
+            empty_stations
+                .verify_receipts(&[receipt(vec![good.clone()])])
+                .is_err()
+        );
+
+        let mut inverted_req = requirement();
+        inverted_req.start = datetime!(2026-01-17 06:00 UTC);
+        inverted_req.end = datetime!(2026-01-17 00:00 UTC);
+        assert!(
+            inverted_req
+                .verify_receipts(&[receipt(vec![good.clone()])])
+                .is_err()
+        );
+
+        // Point window (start == end) succeeds when covered by a point batch (start == end).
+        let mut point_req = requirement();
+        point_req.end = point_req.start;
+        let point_batch = batch(
+            "2026-01-17T00:00:00Z",
+            "2026-01-17T00:00:00Z",
+            "2026-01-17T06:16:00Z",
+        );
+        assert!(
+            point_req
+                .verify_receipts(&[receipt(vec![point_batch])])
+                .is_ok()
+        );
+
+        // covers() includes spans ending exactly at start for a point window.
+        let t0 = datetime!(2026-01-17 00:00 UTC);
+        assert!(covers(vec![(t0 - time::Duration::HOUR, t0)], t0, t0));
+
+        // Version and interval checks.
+        let wrong_ver = json!({
+            "version": "awc-history-v2",
+            "interval": "closed",
+            "batches": [good.clone()]
+        })
+        .to_string();
+        assert!(requirement().verify_receipts(&[wrong_ver]).is_err());
+        let wrong_interval = json!({
+            "version": "awc-history-v1",
+            "interval": "open",
+            "batches": [good.clone()]
+        })
+        .to_string();
+        assert!(requirement().verify_receipts(&[wrong_interval]).is_err());
+
+        // Hash format (64 hex chars), complete/200 count > 0, empty/200 count == 0 + hash.
+        let mut short_hash = good.clone();
+        short_hash["source_sha256"] = json!("a".repeat(63));
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![short_hash])])
+                .is_err()
+        );
+
+        let mut non_hex_hash = good.clone();
+        non_hex_hash["source_sha256"] = json!("z".repeat(64));
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![non_hex_hash])])
+                .is_err()
+        );
+
+        let mut complete_no_hash = good.clone();
+        complete_no_hash["source_sha256"] = serde_json::Value::Null;
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![complete_no_hash])])
+                .is_err()
+        );
+
+        let mut complete_zero = good.clone();
+        complete_zero["response_count"] = json!(0);
+        complete_zero["report_count"] = json!(0);
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![complete_zero])])
+                .is_err()
+        );
+
+        let mut empty_200 = good.clone();
+        empty_200["status"] = json!("empty");
+        empty_200["response_status"] = json!(200);
+        empty_200["response_count"] = json!(0);
+        empty_200["report_count"] = json!(0);
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![empty_200.clone()])])
+                .is_ok()
+        );
+
+        let mut empty_200_no_hash = empty_200.clone();
+        empty_200_no_hash["source_sha256"] = serde_json::Value::Null;
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![empty_200_no_hash])])
+                .is_err()
+        );
+
+        let mut empty_200_nonzero = empty_200;
+        empty_200_nonzero["response_count"] = json!(1);
+        empty_200_nonzero["report_count"] = json!(1);
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![empty_200_nonzero])])
+                .is_err()
+        );
+
+        // Individual batch rejection conditions and equality boundaries.
+        let mut bad_url = good.clone();
+        bad_url["source_url"] = json!("https://evil.example/api/data/metar?ids=KPWM");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![bad_url])])
+                .is_err()
+        );
+
+        let mut fewer_reports = good.clone();
+        fewer_reports["report_count"] = json!(2);
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![fewer_reports])])
+                .is_ok()
+        );
+
+        let mut more_reports = good.clone();
+        more_reports["report_count"] = json!(4);
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![more_reports])])
+                .is_err()
+        );
+
+        let mut with_error = good.clone();
+        with_error["error"] = json!("partial");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![with_error])])
+                .is_err()
+        );
+
+        let mut inverted_batch = good.clone();
+        inverted_batch["window_start"] = json!("2026-01-17T06:00:00Z");
+        inverted_batch["window_end"] = json!("2026-01-17T00:00:00Z");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![inverted_batch])])
+                .is_err()
+        );
+
+        let mut end_eq_req = good.clone();
+        end_eq_req["window_end"] = json!("2026-01-17T06:16:00Z");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![end_eq_req])])
+                .is_ok()
+        );
+
+        let mut end_after_req = good.clone();
+        end_after_req["window_end"] = json!("2026-01-17T06:20:00Z");
+        end_after_req["completed_at"] = json!("2026-01-17T06:20:00Z");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![end_after_req])])
+                .is_err()
+        );
+
+        let mut req_after_comp = good.clone();
+        req_after_comp["requested_at"] = json!("2026-01-17T06:17:00Z");
+        req_after_comp["completed_at"] = json!("2026-01-17T06:16:00Z");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![req_after_comp])])
+                .is_err()
+        );
+
+        let mut future_comp = good.clone();
+        future_comp["completed_at"] = json!("2099-01-01T00:00:00Z");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![future_comp])])
+                .is_err()
+        );
+
+        // Defect touching only self.end (start == end after clamp) still requires later coverage.
+        let mut edge_defect = batch(
+            "2026-01-17T06:00:00Z",
+            "2026-01-17T07:00:00Z",
+            "2026-01-17T06:18:00Z",
+        );
+        edge_defect["status"] = json!("failed");
+        edge_defect["failure_kind"] = json!("response");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![good.clone(), edge_defect])])
+                .is_err()
+        );
+
+        // Defect completely outside the requirement window does not block.
+        let mut outside_defect = batch(
+            "2026-01-17T07:00:00Z",
+            "2026-01-17T08:00:00Z",
+            "2026-01-17T06:18:00Z",
+        );
+        outside_defect["status"] = json!("failed");
+        outside_defect["failure_kind"] = json!("response");
+        assert!(
+            requirement()
+                .verify_receipts(&[receipt(vec![good, outside_defect])])
+                .is_ok()
+        );
+    }
 }

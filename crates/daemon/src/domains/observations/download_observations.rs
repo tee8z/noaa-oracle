@@ -1137,5 +1137,221 @@ mod precipitation_tests {
         assert_eq!(precipitation(Some("0.02"), AO1), Some(0.02));
         assert_eq!(precipitation(Some("0.005"), AO2), Some(0.005), "trace");
         assert!(!is_ao2("KXYZ 032151Z AO2 RMK AO1"), "only remarks count");
+        assert_eq!(
+            precipitation(Some("0.0"), "SPECI KORD 032151Z 23006KT RMK AO2"),
+            None
+        );
+        assert_eq!(
+            precipitation(Some("0.0"), "METAR KORD 032151Z 23006KT RMK AO2"),
+            Some(0.0)
+        );
+        assert_eq!(
+            precipitation(Some("0.05"), "SPECI KORD 032151Z 23006KT RMK AO2"),
+            Some(0.05)
+        );
+        assert_eq!(
+            precipitation(Some("0.0"), "SPECI KORD 032151Z 23006KT RMK AO2 P0000"),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn calm_wind_temperature_rounding_raw_groups_and_precip_remarks() {
+        // Calm wind (0 kt) must not be rejected as negative wind speed.
+        let calm = Metar {
+            raw_text: "METAR KORD 241851Z 00000KT 10SM CLR 14/03 A3044 RMK AO2 T01400030".into(),
+            metar_type: Some("METAR".into()),
+            station_id: "KORD".into(),
+            observation_time: Some("2026-09-24T18:51:00Z".into()),
+            latitude: Some("41.98".into()),
+            longitude: Some("-87.90".into()),
+            temp_c: Some("14.0".into()),
+            dewpoint_c: Some("3.0".into()),
+            wind_dir_degrees: Some("0".into()),
+            wind_speed_kt: Some("0".into()),
+            elevation_m: None,
+            wx_string: None,
+            precip_in: None,
+        };
+        let cw = CurrentWeather::try_from(calm).unwrap();
+        assert_eq!(cw.quality_status, "validated");
+
+        // validate_temperatures: T-remark whole vs fractional, body 0.5 boundary, exact tolerance equality.
+        assert!(validate_temperatures("KORD 14/03 RMK T01440028", Some(14.0), Some(3.0)).is_ok());
+        assert!(validate_temperatures("KORD 14/03 RMK T01440028", Some(14.5), Some(3.0)).is_err());
+        assert!(validate_temperatures("KORD 14/03", Some(14.5), Some(3.0)).is_ok());
+        assert!(validate_temperatures("KORD 00/00", Some(0.5 + 1e-6), Some(0.0)).is_ok());
+
+        // raw_temperatures: duplicate body or duplicate precise returns None; body/precise mismatch.
+        assert!(raw_temperatures("KORD 14/03 14/03 RMK T01400030").is_none());
+        assert!(raw_temperatures("KORD 14/03 RMK T01400030 T01400030").is_none());
+        assert!(raw_temperatures("KORD 14/03 RMK T01450030").is_some());
+        assert!(raw_temperatures("KORD 14/03 RMK T01600030").is_none());
+        assert!(raw_temperatures("KORD 14/03 RMK T01400050").is_none());
+
+        // precise_temperature: length != 4 or non-digit rejected.
+        assert_eq!(precise_temperature("01234"), None);
+        assert_eq!(precise_temperature("0+12"), None);
+
+        // raw_precipitation only inspects tokens after RMK.
+        assert_eq!(
+            raw_precipitation("KORD 032151Z P0010 RMK AO2").unwrap(),
+            None
+        );
+        assert_eq!(
+            raw_precipitation("KORD 032151Z RMK P0010").unwrap(),
+            Some(Some(0.10))
+        );
+    }
+
+    struct WarnCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl slog::Drain for WarnCounter {
+        type Ok = ();
+        type Err = slog::Never;
+
+        fn log(
+            &self,
+            record: &slog::Record<'_>,
+            _values: &slog::OwnedKVList,
+        ) -> Result<(), slog::Never> {
+            if record.level() == slog::Level::Warning {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_reports_counts_out_of_scope_unverified_and_warning_threshold() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let warns = Arc::new(AtomicUsize::new(0));
+        let logger = Logger::root(WarnCounter(warns.clone()), slog::o!());
+        let limiter = Arc::new(tokio::sync::Mutex::new(crate::RateLimiter::new(
+            5,
+            std::time::Duration::from_secs(1),
+        )));
+        let fetcher = Arc::new(XmlFetcher::new(logger.clone(), "test", limiter).unwrap());
+        let service = ObservationService::new(logger, fetcher);
+
+        let city_weather = CityWeather {
+            city_data: [(
+                "KORD".into(),
+                crate::WeatherStation {
+                    station_id: "KORD".into(),
+                    station_name: "Chicago".into(),
+                    state: "IL".into(),
+                    iata_id: "ORD".into(),
+                    elevation_m: Some(200.0),
+                    latitude: "41.98".into(),
+                    longitude: "-87.90".into(),
+                    reports_metar: true,
+                },
+            )]
+            .into(),
+        };
+
+        let make_metar = |station: &str, raw: &str, temp: &str| Metar {
+            raw_text: raw.into(),
+            metar_type: Some("METAR".into()),
+            station_id: station.into(),
+            observation_time: Some("2026-09-24T18:51:00Z".into()),
+            latitude: Some("41.98".into()),
+            longitude: Some("-87.90".into()),
+            temp_c: Some(temp.into()),
+            dewpoint_c: Some("3.0".into()),
+            wind_dir_degrees: Some("0".into()),
+            wind_speed_kt: Some("0".into()),
+            elevation_m: None,
+            wx_string: None,
+            precip_in: None,
+        };
+        let make_history = |reports: Vec<Metar>| HistoryCollection {
+            reports,
+            sources: BTreeMap::new(),
+            precipitation: None,
+            retry: Vec::new(),
+            coverage: ObservationCoverage {
+                version: "awc-history-v1".into(),
+                interval: "closed".into(),
+                window_start: "2026-09-24T18:00:00Z".into(),
+                window_end: "2026-09-24T19:00:00Z".into(),
+                completed_at: "2026-09-24T19:00:01Z".into(),
+                batches: Vec::new(),
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Clean report only: 0 warnings.
+        let clean = make_metar(
+            "KORD",
+            "METAR KORD 241851Z 00000KT 10SM CLR 14/03 A3044 RMK AO2 T01400030",
+            "14.0",
+        );
+        let p1 = dir.path().join("clean.parquet");
+        let r1 = service
+            .write_history(
+                &city_weather,
+                p1.to_str().unwrap(),
+                &make_history(vec![clean]),
+            )
+            .unwrap();
+        assert_eq!(r1.written, 1);
+        assert_eq!(r1.rejected, 0);
+        assert_eq!(r1.unverified, 0);
+        assert_eq!(warns.load(Ordering::Relaxed), 0);
+
+        // 2. Two out-of-scope + 1 rejected: warns increments to 1 and sidecar records out_of_scope == 2.
+        let oos1 = make_metar("KLAX", "METAR KLAX 241851Z 00000KT 14/03", "14.0");
+        let oos2 = make_metar("KJFK", "METAR KJFK 241851Z 00000KT 14/03", "14.0");
+        let rejected = make_metar(
+            "KORD",
+            "METAR KORD 241851Z 00000KT 10SM CLR 14/03 A3044 RMK AO2 T01400030",
+            "99.0",
+        );
+        let p2 = dir.path().join("oos.parquet");
+        let r2 = service
+            .write_history(
+                &city_weather,
+                p2.to_str().unwrap(),
+                &make_history(vec![oos1, oos2, rejected.clone()]),
+            )
+            .unwrap();
+        assert_eq!(r2.rejected, 1);
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+        let sidecar: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{}.quality.json", p2.display())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["out_of_scope"], 2);
+
+        // 3. 1 rejected + 1 unverified: warns increments to 2 (kills rejected + unverified -> -).
+        let unverified = make_metar("KORD", "METAR KORD 241851Z 00000KT 10SM CLR A3044", "14.0");
+        let p3 = dir.path().join("both.parquet");
+        let r3 = service
+            .write_history(
+                &city_weather,
+                p3.to_str().unwrap(),
+                &make_history(vec![rejected, unverified.clone()]),
+            )
+            .unwrap();
+        assert_eq!(r3.rejected, 1);
+        assert_eq!(r3.unverified, 1);
+        assert_eq!(warns.load(Ordering::Relaxed), 2);
+
+        // 4. 0 rejected + 2 unverified: unverified == 2 and warns increments to 3.
+        let p4 = dir.path().join("unverified.parquet");
+        let r4 = service
+            .write_history(
+                &city_weather,
+                p4.to_str().unwrap(),
+                &make_history(vec![unverified.clone(), unverified]),
+            )
+            .unwrap();
+        assert_eq!(r4.rejected, 0);
+        assert_eq!(r4.unverified, 2);
+        assert_eq!(warns.load(Ordering::Relaxed), 3);
     }
 }

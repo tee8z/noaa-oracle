@@ -1241,4 +1241,10 @@ mod tests {
             "1w (+1.0)"
         );
     }
+
+    #[test]
+    fn total_score_preserves_large_base_scores_without_premature_clamping() {
+        // i64::MAX as u64 % 10_000 == 5_807; a base_score above that must not clamp to 5_807.
+        assert_eq!(total_score(entry_id(1_000), 10_000).unwrap(), 100_000_000);
+    }
 }

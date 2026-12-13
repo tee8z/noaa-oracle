@@ -352,4 +352,40 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn prune_removes_old_days_and_abandoned_tmp_files_only() {
+        assert_eq!(OTHER_VERSION_IDLE, Duration::from_secs(21_600));
+
+        let dir = tempfile::tempdir().unwrap();
+        let derived = DerivedForecasts::new(&dir.path().join("derived"));
+        let old_day = derived.root.join("2026-09-25");
+        let boundary_day = derived.root.join("2026-09-26");
+        let keep_day = derived.root.join("2026-09-27");
+        for d in [&old_day, &boundary_day, &keep_day] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let keep_parquet = keep_day.join("forecasts_2026-09-27T00:00:00Z.parquet");
+        let fresh_tmp = keep_day.join(".fresh.tmp");
+        let exact_hour_tmp = keep_day.join(".exact.tmp");
+        let abandoned_tmp = keep_day.join(".abandoned.tmp");
+        for f in [&keep_parquet, &fresh_tmp, &exact_hour_tmp, &abandoned_tmp] {
+            fs::write(f, b"x").unwrap();
+        }
+        age(&keep_parquet, Duration::from_secs(3 * 3600));
+        age(&fresh_tmp, Duration::from_secs(30 * 60));
+        age(&exact_hour_tmp, Duration::from_millis(3_600_200));
+        age(&abandoned_tmp, Duration::from_secs(2 * 3600));
+
+        derived.prune(time::macros::date!(2026 - 09 - 26)).unwrap();
+
+        assert!(!old_day.exists());
+        assert!(boundary_day.exists());
+        assert!(keep_day.exists());
+        assert!(keep_parquet.exists());
+        assert!(fresh_tmp.exists());
+        assert!(exact_hour_tmp.exists());
+        assert!(!abandoned_tmp.exists());
+    }
 }
