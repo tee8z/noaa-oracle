@@ -33,10 +33,15 @@ pub use app_error::AppError;
 pub use config::{Cli, Configuration, setup_logger};
 pub use database::Database;
 pub use events::{
-    AddEventEntries, AddEventEntry, CaptainPick, CreateEvent, Event, EventStatus, EventSummary,
-    ScoringField, ValueOptions, Weather, WeatherChoices, WeatherEntry,
+    AddEventEntries, AddEventEntry, CaptainPick, CreateEvent, Event, EventRoundsResponse,
+    EventStatus, EventSummary, ScoringField, StreakRoundPick, StreakRoundStatus, StreakRoundView,
+    SubmitStreakPick, ValueOptions, Weather, WeatherChoices, WeatherEntry,
 };
 pub use file_access::{FileData, FileParams, ParquetFileName};
 pub use routes::{ForecastRequest, ObservationRequest, TemperatureUnit};
+pub use scoring::{
+    ScoringRules, StreakConfig, StreakEliminationReason, StreakPickMode, StreakPickOutcome,
+    StreakPrediction, StreakStanding,
+};
 pub use startup::{AppParts, AppState, Background, EtlRejected, app, run_until_stop};
 pub use weather_data::{DailyObservation, Forecast, Observation, Station, WeatherData};

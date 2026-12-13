@@ -30,7 +30,11 @@ use uuid::Uuid;
 
 use crate::{
     lines::{self, Line},
-    scoring::{self, Pick, ScoringRules},
+    scoring::{
+        self, MAX_STREAK_ROUND_INTERVAL_SECS, MAX_STREAK_ROUNDS, MAX_STREAK_STRIKES,
+        MIN_STREAK_ROUND_INTERVAL_SECS, MIN_STREAK_ROUNDS, Pick, ScoringRules, StreakConfig,
+        StreakPickOutcome, StreakPrediction, StreakStanding,
+    },
     signing::{EventNonce, SigningKey},
     sources::{OutcomeSource, Reading, SourceError, Sources, noaa},
     statement::SignedStatement,
@@ -97,6 +101,10 @@ pub struct CreateEvent {
     /// this event scores; only those lines are copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines_from_event: Option<Uuid>,
+    /// Multi-round schedule and elimination settings. Required when `scoring_rules` is `streak`
+    /// and forbidden for other scoring rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streak: Option<StreakConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +165,12 @@ pub enum EventRejection {
         "lines_from_event {event} has no line fitted on this event's window length for {missing}"
     )]
     LinesSourceEventMissingLines { event: Uuid, missing: String },
+    #[error("streak scoring rules require a streak configuration")]
+    StreakConfigRequired,
+    #[error("streak configuration is only valid with streak scoring rules")]
+    StreakConfigUnexpected,
+    #[error("invalid streak configuration: {0}")]
+    InvalidStreakConfig(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -210,6 +224,36 @@ pub enum EntryRejection {
     },
     #[error("entry {0} must mark captain on `picks` or `captain`, not both")]
     CaptainFormat(Uuid),
+    #[error("streak entry {0} must not include upfront picks; submit picks per round")]
+    StreakUpfrontPicksNotAllowed(Uuid),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StreakPickRejection {
+    #[error("event {0} is not a streak event")]
+    NotStreakEvent(Uuid),
+    #[error("event {0} has already been finalized")]
+    EventFinalized(Uuid),
+    #[error("entries have not been registered yet for event {0}")]
+    EntriesNotSubmitted(Uuid),
+    #[error("round {round} does not exist for event {event}")]
+    InvalidRound { event: Uuid, round: u32 },
+    #[error("round {round} is not open for picks yet")]
+    RoundNotOpen { round: u32 },
+    #[error(
+        "round {round} is locked; picks must be submitted before its observation window starts"
+    )]
+    RoundLocked { round: u32 },
+    #[error("round {round} is already settled")]
+    RoundSettled { round: u32 },
+    #[error("entry {entry} is not registered in event {event}")]
+    EntryNotFound { event: Uuid, entry: Uuid },
+    #[error("entry {entry} is already eliminated")]
+    EntryEliminated { entry: Uuid },
+    #[error("target {location:?} is not part of this event")]
+    UnknownLocation { location: String },
+    #[error("metric {field:?} is not scored by this event")]
+    UnscoredField { field: String },
 }
 
 /// A validated event with its announcement, ready to store.
@@ -234,6 +278,10 @@ pub struct NewEvent {
     /// One per location and metric for `lines` events, added by the oracle
     /// after [`NewEvent::build`]; empty for `fixed` events.
     pub lines: Vec<Line>,
+    /// Present for `streak` events: multi-round schedule and elimination settings.
+    pub streak: Option<StreakConfig>,
+    /// Pre-computed round schedule for `streak` events; empty for other modes.
+    pub rounds: Vec<StreakRoundRecord>,
 }
 
 impl NewEvent {
@@ -301,16 +349,84 @@ impl NewEvent {
         {
             return Err(EventRejection::ScoringFields);
         }
-        source
-            .check_window(
-                crate::sources::ObservationWindow {
-                    start: event.start_observation_date,
-                    end: event.end_observation_date,
-                },
-                &metrics,
-            )
-            .map_err(EventRejection::Window)?;
         let scoring_rules = event.scoring_rules.unwrap_or_default();
+        let start_utc = event.start_observation_date.to_offset(UtcOffset::UTC);
+        let end_utc = event.end_observation_date.to_offset(UtcOffset::UTC);
+        let (streak, rounds) = if scoring_rules.is_streak() {
+            let config = event.streak.ok_or(EventRejection::StreakConfigRequired)?;
+            if !(MIN_STREAK_ROUNDS..=MAX_STREAK_ROUNDS).contains(&config.total_rounds) {
+                return Err(EventRejection::InvalidStreakConfig(format!(
+                    "total_rounds must be between {MIN_STREAK_ROUNDS} and {MAX_STREAK_ROUNDS}, got {}",
+                    config.total_rounds
+                )));
+            }
+            if !(MIN_STREAK_ROUND_INTERVAL_SECS..=MAX_STREAK_ROUND_INTERVAL_SECS)
+                .contains(&config.round_interval_secs)
+            {
+                return Err(EventRejection::InvalidStreakConfig(format!(
+                    "round_interval_secs must be between {MIN_STREAK_ROUND_INTERVAL_SECS} and {MAX_STREAK_ROUND_INTERVAL_SECS}, got {}",
+                    config.round_interval_secs
+                )));
+            }
+            if config.observation_window_secs == 0
+                || config.observation_window_secs > config.round_interval_secs
+            {
+                return Err(EventRejection::InvalidStreakConfig(
+                    "observation_window_secs must be positive and no longer than round_interval_secs"
+                        .into(),
+                ));
+            }
+            if config.strikes_allowed > MAX_STREAK_STRIKES {
+                return Err(EventRejection::InvalidStreakConfig(format!(
+                    "strikes_allowed must be at most {MAX_STREAK_STRIKES}, got {}",
+                    config.strikes_allowed
+                )));
+            }
+            let expected_secs = i64::try_from(config.round_interval_secs)
+                .ok()
+                .and_then(|s| i64::from(config.total_rounds).checked_mul(s))
+                .ok_or_else(|| {
+                    EventRejection::InvalidStreakConfig("season duration overflows".into())
+                })?;
+            let actual_secs = (end_utc - start_utc).whole_seconds();
+            if actual_secs != expected_secs || (end_utc - start_utc).subsec_nanoseconds() != 0 {
+                return Err(EventRejection::InvalidStreakConfig(format!(
+                    "end_observation_date - start_observation_date must equal total_rounds * round_interval_secs ({expected_secs}s), got {actual_secs}s"
+                )));
+            }
+            if event.number_of_values_per_entry != 1 {
+                return Err(EventRejection::InvalidStreakConfig(
+                    "number_of_values_per_entry must be 1 for streak events".into(),
+                ));
+            }
+            let rounds = build_streak_rounds(event.id, start_utc, config);
+            // Validate round 1's observation window against source period rules.
+            let first = &rounds[0];
+            source
+                .check_window(
+                    crate::sources::ObservationWindow {
+                        start: first.start_observation_date,
+                        end: first.end_observation_date,
+                    },
+                    &metrics,
+                )
+                .map_err(EventRejection::Window)?;
+            (Some(config), rounds)
+        } else {
+            if event.streak.is_some() {
+                return Err(EventRejection::StreakConfigUnexpected);
+            }
+            source
+                .check_window(
+                    crate::sources::ObservationWindow {
+                        start: event.start_observation_date,
+                        end: event.end_observation_date,
+                    },
+                    &metrics,
+                )
+                .map_err(EventRejection::Window)?;
+            (None, vec![])
+        };
         if scoring_rules.uses_lines()
             && let Some(metric) = metrics.iter().find(|metric| {
                 source
@@ -349,8 +465,8 @@ impl NewEvent {
             id: event.id,
             source: source.id().as_str().to_owned(),
             signing_date,
-            start_observation_date: event.start_observation_date.to_offset(UtcOffset::UTC),
-            end_observation_date: event.end_observation_date.to_offset(UtcOffset::UTC),
+            start_observation_date: start_utc,
+            end_observation_date: end_utc,
             locations: event.locations,
             metrics,
             number_of_values_per_entry: event.number_of_values_per_entry,
@@ -365,6 +481,8 @@ impl NewEvent {
             unlisted: event.unlisted,
             scoring_rules,
             lines: vec![],
+            streak,
+            rounds,
         })
     }
 
@@ -424,6 +542,8 @@ pub struct EventRecord {
     /// When the oracle closed the event for having no entries at its
     /// signing date. Such an event is never attested.
     pub settled_without_entries_at: Option<OffsetDateTime>,
+    /// Multi-round schedule and elimination settings for `streak` events.
+    pub streak: Option<StreakConfig>,
 }
 
 impl EventRecord {
@@ -484,6 +604,7 @@ impl EventRecord {
             settlement_block: None,
             settled_without_entries_at: self.settled_without_entries_at,
             scoring_rules: self.scoring_rules,
+            streak: self.streak,
             lines,
             statement: None,
         }
@@ -511,6 +632,7 @@ impl EventRecord {
             settlement_block: None,
             settled_without_entries_at: self.settled_without_entries_at,
             scoring_rules: self.scoring_rules,
+            streak: self.streak,
         }
     }
 }
@@ -581,6 +703,15 @@ pub fn validate_entries(
 /// The entry's picks, from whichever form it used, checked against the
 /// event: known targets, enabled metrics, no repeats, and a bounded count.
 fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, EntryRejection> {
+    if event.scoring_rules.is_streak() {
+        if !entry.picks.is_empty()
+            || !entry.expected_observations.is_empty()
+            || entry.captain.is_some()
+        {
+            return Err(EntryRejection::StreakUpfrontPicksNotAllowed(entry.id));
+        }
+        return Ok(vec![]);
+    }
     let mut picks: Vec<Pick> = match (
         entry.picks.is_empty(),
         entry.expected_observations.is_empty(),
@@ -655,7 +786,7 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
             1 => {}
             _ => return Err(EntryRejection::MultipleCaptains(entry.id)),
         },
-        ScoringRules::Fixed | ScoringRules::Lines => {
+        ScoringRules::Fixed | ScoringRules::Lines | ScoringRules::Streak => {
             if captains > 0 {
                 return Err(EntryRejection::CaptainNotAllowed(entry.id));
             }
@@ -837,6 +968,9 @@ pub struct EventSummary {
     /// How picks score; the lines of a `lines` event are on the event itself
     #[serde(default)]
     pub scoring_rules: ScoringRules,
+    /// Multi-round schedule and elimination settings for `streak` events
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streak: Option<StreakConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
@@ -895,6 +1029,9 @@ pub struct Event {
     /// How picks score
     #[serde(default)]
     pub scoring_rules: ScoringRules,
+    /// Multi-round schedule and elimination settings for `streak` events
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streak: Option<StreakConfig>,
     /// For `lines` events, the line each location and metric scores
     /// against, fixed when the event was created
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -903,6 +1040,129 @@ pub struct Event {
     /// Lets a party that never saw the event check a contract built on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<SignedStatement>,
+}
+
+/// A stored round in a multi-round `streak` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreakRoundRecord {
+    pub event_id: Uuid,
+    pub round_number: u32,
+    pub open_at: OffsetDateTime,
+    pub start_observation_date: OffsetDateTime,
+    pub end_observation_date: OffsetDateTime,
+    pub settled_at: Option<OffsetDateTime>,
+}
+
+impl StreakRoundRecord {
+    pub fn status(&self, now: OffsetDateTime) -> StreakRoundStatus {
+        if self.settled_at.is_some() {
+            StreakRoundStatus::Settled
+        } else if now < self.open_at {
+            StreakRoundStatus::Upcoming
+        } else if now < self.start_observation_date {
+            StreakRoundStatus::Open
+        } else {
+            StreakRoundStatus::Locked
+        }
+    }
+}
+
+/// Computes the deterministic schedule of rounds for a Streak event.
+///
+/// Round `r` (`1..=total_rounds`) opens at `start + (r - 1) * round_interval`
+/// and observes the final `observation_window_secs` of that interval:
+/// `[start + r * round_interval - observation_window, start + r * round_interval]`.
+pub fn build_streak_rounds(
+    event_id: Uuid,
+    start: OffsetDateTime,
+    config: StreakConfig,
+) -> Vec<StreakRoundRecord> {
+    let interval = Duration::seconds(config.round_interval_secs as i64);
+    let obs_len = Duration::seconds(config.observation_window_secs as i64);
+    (1..=config.total_rounds)
+        .map(|round_number| {
+            let open_at = start + interval * (round_number - 1);
+            let end_observation_date = start + interval * round_number;
+            let start_observation_date = end_observation_date - obs_len;
+            StreakRoundRecord {
+                event_id,
+                round_number,
+                open_at,
+                start_observation_date,
+                end_observation_date,
+                settled_at: None,
+            }
+        })
+        .collect()
+}
+
+/// Lifecycle state of one Streak round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakRoundStatus {
+    Upcoming,
+    Open,
+    Locked,
+    Settled,
+}
+
+/// Request body for submitting or updating a single entry's pick in a Streak round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SubmitStreakPick {
+    pub entry_id: Uuid,
+    pub target: String,
+    pub metric: String,
+    pub prediction: StreakPrediction,
+}
+
+/// Stored and returned view of one entry's pick in a Streak round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StreakRoundPick {
+    pub round_number: u32,
+    pub entry_id: Uuid,
+    pub target: String,
+    pub metric: String,
+    pub prediction: StreakPrediction,
+    #[serde(with = "time::serde::rfc3339")]
+    pub submitted_at: OffsetDateTime,
+    pub outcome: StreakPickOutcome,
+    pub margin_tenths: u64,
+}
+
+/// Public view of one round in a Streak event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct StreakRoundView {
+    pub round_number: u32,
+    pub status: StreakRoundStatus,
+    #[serde(with = "time::serde::rfc3339")]
+    pub open_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub start_observation_date: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub end_observation_date: OffsetDateTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub settled_at: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<Line>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readings: Vec<Reading>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<StreakRoundPick>,
+}
+
+/// Full multi-round state returned by `GET /oracle/events/{event_id}/rounds`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct EventRoundsResponse {
+    pub event_id: Uuid,
+    pub streak: StreakConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_round: Option<u32>,
+    pub standings: Vec<StreakStanding>,
+    pub rounds: Vec<StreakRoundView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -1288,6 +1548,7 @@ mod tests {
             unlisted: false,
             scoring_rules: None,
             lines_from_event: None,
+            streak: None,
         }
     }
 
@@ -1320,6 +1581,7 @@ mod tests {
             unlisted: new.unlisted,
             scoring_rules: new.scoring_rules,
             settled_without_entries_at: None,
+            streak: new.streak,
         }
     }
 

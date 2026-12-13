@@ -204,6 +204,9 @@ pub fn event_detail_content(
                             ScoringRules::Showdown => {
                                 "Showdown: one of Over, Par, and Under happens for each pick; a right pick earns 10.0–15.0 points by margin or bullseye closeness, with one 2× Captain pick per entry."
                             }
+                            ScoringRules::Streak => {
+                                "Streak: multi-round weekly survival against per-round calibrated lines (Not Under / Not Over); longest streak broken by cumulative margin wins."
+                            }
                             ScoringRules::Lines => {
                                 "Lines: one of Over, Par, and Under happens for each pick; a right pick earns "
                                 (LINE_POINTS) " points."

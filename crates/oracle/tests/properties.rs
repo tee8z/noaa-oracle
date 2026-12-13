@@ -12,7 +12,8 @@ use oracle::lines::{self, Band};
 use oracle::request_context::{Cidr, log_value};
 use oracle::scoring::{
     self, LINE_POINTS, OVER_OR_UNDER_POINTS, PAR_POINTS, SHOWDOWN_BASE_TENTHS,
-    SHOWDOWN_CAPTAIN_MULTIPLIER, SHOWDOWN_MAX_BONUS_TENTHS, Scored,
+    SHOWDOWN_CAPTAIN_MULTIPLIER, SHOWDOWN_MAX_BONUS_TENTHS, Scored, StreakPickMode,
+    StreakPrediction,
 };
 use oracle::signing::SigningKey;
 use oracle::sources::{ParRule, Reading};
@@ -238,6 +239,83 @@ proptest! {
         );
         prop_assert_eq!(locked_over, max_pts);
         prop_assert_eq!(locked_under, max_pts);
+    }
+
+    #[test]
+    fn streak_avoid_tail_bounds_monotonicity_and_settled_cuts(
+        baseline in -100.0f64..=100.0f64,
+        miss in -100.0f64..=100.0f64,
+        delta in 0.0f64..=50.0f64,
+        band in band_strategy(),
+    ) {
+        let r = reading(Some(baseline), Some(baseline + miss));
+        let (nu_won, nu_margin) = scoring::streak_pick_result(
+            StreakPrediction::NotUnder,
+            StreakPickMode::AvoidTail,
+            band,
+            &r,
+        )
+        .unwrap();
+        let (no_won, no_margin) = scoring::streak_pick_result(
+            StreakPrediction::NotOver,
+            StreakPickMode::AvoidTail,
+            band,
+            &r,
+        )
+        .unwrap();
+
+        // At least one of NotUnder / NotOver must win (both win inside Par).
+        prop_assert!(nu_won || no_won);
+        prop_assert!(nu_margin <= SHOWDOWN_MAX_BONUS_TENTHS);
+        prop_assert!(no_margin <= SHOWDOWN_MAX_BONUS_TENTHS);
+        if !nu_won {
+            prop_assert_eq!(nu_margin, 0);
+        }
+        if !no_won {
+            prop_assert_eq!(no_margin, 0);
+        }
+
+        // Monotonicity past the losing tail threshold.
+        let a = band.lower + delta;
+        let b = a + delta;
+        let (oa, ma) = scoring::streak_pick_result(
+            StreakPrediction::NotUnder,
+            StreakPickMode::AvoidTail,
+            band,
+            &reading(Some(baseline), Some(baseline + a)),
+        )
+        .unwrap();
+        let (ob, mb) = scoring::streak_pick_result(
+            StreakPrediction::NotUnder,
+            StreakPickMode::AvoidTail,
+            band,
+            &reading(Some(baseline), Some(baseline + b)),
+        )
+        .unwrap();
+        prop_assert!(oa);
+        prop_assert!(ob);
+        prop_assert!(mb >= ma);
+
+        // Settled cuts saturate the margin cap.
+        let (low_cut, high_cut) = scoring::streak_settled_cuts(band);
+        let (nu_sat_won, nu_sat_margin) = scoring::streak_pick_result(
+            StreakPrediction::NotUnder,
+            StreakPickMode::AvoidTail,
+            band,
+            &reading(Some(baseline), Some(baseline + high_cut + 1e-4)),
+        )
+        .unwrap();
+        let (no_sat_won, no_sat_margin) = scoring::streak_pick_result(
+            StreakPrediction::NotOver,
+            StreakPickMode::AvoidTail,
+            band,
+            &reading(Some(baseline), Some(baseline + low_cut - 1e-4)),
+        )
+        .unwrap();
+        prop_assert!(nu_sat_won);
+        prop_assert_eq!(nu_sat_margin, SHOWDOWN_MAX_BONUS_TENTHS);
+        prop_assert!(no_sat_won);
+        prop_assert_eq!(no_sat_margin, SHOWDOWN_MAX_BONUS_TENTHS);
     }
 
     #[test]

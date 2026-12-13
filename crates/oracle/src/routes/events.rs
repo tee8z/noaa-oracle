@@ -19,8 +19,8 @@ use crate::{
     database::{WriteError, is_sqlite_busy},
     events::MAX_LOCATIONS,
     events::{
-        AddEventEntries, CreateEvent, EntryRejection, Event, EventFilter, EventSummary,
-        WeatherEntry,
+        AddEventEntries, CreateEvent, EntryRejection, Event, EventFilter, EventRoundsResponse,
+        EventSummary, StreakPickRejection, StreakRoundPick, SubmitStreakPick, WeatherEntry,
     },
     lines::{Line, LinePair},
     oracle::{Error, Oracle},
@@ -407,6 +407,57 @@ pub async fn get_event_entry(
 }
 
 #[utoipa::path(
+    get,
+    path = "/oracle/events/{event_id}/rounds",
+    params(
+        ("event_id" = Uuid, Path, description = "ID of a Streak event"),
+    ),
+    responses(
+        (status = OK, description = "Round schedule, frozen lines, picks, readings, and standings", body = EventRoundsResponse),
+        (status = BAD_REQUEST, description = "Event is not a streak event", body = ErrorBody),
+        (status = NOT_FOUND, description = "Event not found", body = ErrorBody),
+    ))]
+pub async fn get_event_rounds(
+    State(state): State<Arc<AppState>>,
+    Path(event_id): Path<Uuid>,
+) -> Result<Json<EventRoundsResponse>, Error> {
+    state.oracle.get_event_rounds(event_id).await.map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/oracle/events/{event_id}/rounds/{round_number}/picks",
+    params(
+        ("event_id" = Uuid, Path, description = "ID of a Streak event"),
+        ("round_number" = u32, Path, description = "1-based round number"),
+    ),
+    request_body = SubmitStreakPick,
+    responses(
+        (status = OK, description = "Stored or updated weekly pick", body = StreakRoundPick),
+        (status = BAD_REQUEST, description = "Invalid pick or round closed", body = ErrorBody),
+        (status = UNAUTHORIZED, description = "Missing, stale, replayed, or mismatched NIP-98 authorization"),
+        (status = FORBIDDEN, description = "Signer is not this event's coordinator"),
+        (status = NOT_FOUND, description = "Event or entry not found", body = ErrorBody),
+        (status = SERVICE_UNAVAILABLE, description = "The oracle is shutting down or its write queue is full; retry later", body = ErrorBody),
+    ))]
+pub async fn submit_streak_pick(
+    State(state): State<Arc<AppState>>,
+    Path((event_id, round_number)): Path<(Uuid, u32)>,
+    SignedCoordinator(signed): SignedCoordinator,
+) -> Response {
+    let pick: SubmitStreakPick = match json_body(&signed.body) {
+        Ok(pick) => pick,
+        Err(rejection) => return rejection,
+    };
+    state
+        .oracle
+        .submit_streak_pick(signed.pubkey, event_id, round_number, pick)
+        .await
+        .map(Json)
+        .into_response()
+}
+
+#[utoipa::path(
     post,
     path = "/oracle/update",
     responses(
@@ -446,8 +497,14 @@ fn bad_request(message: String) -> Response {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match &self {
-            Error::EventNotFound(_) | Error::EntryNotFound { .. } => StatusCode::NOT_FOUND,
-            Error::InvalidEvent(_) | Error::InvalidFilter(_) => StatusCode::BAD_REQUEST,
+            Error::EventNotFound(_)
+            | Error::EntryNotFound { .. }
+            | Error::InvalidStreakPick(StreakPickRejection::EntryNotFound { .. }) => {
+                StatusCode::NOT_FOUND
+            }
+            Error::InvalidEvent(_) | Error::InvalidFilter(_) | Error::InvalidStreakPick(_) => {
+                StatusCode::BAD_REQUEST
+            }
             Error::InvalidEntries(EntryRejection::AlreadySubmitted) => StatusCode::CONFLICT,
             Error::InvalidEntries(_) => StatusCode::BAD_REQUEST,
             Error::WrongCoordinator(_) => StatusCode::FORBIDDEN,

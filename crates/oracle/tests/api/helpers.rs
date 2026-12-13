@@ -320,6 +320,7 @@ pub fn event_at(now: OffsetDateTime) -> CreateEvent {
         unlisted: false,
         scoring_rules: None,
         lines_from_event: None,
+        streak: None,
     }
 }
 

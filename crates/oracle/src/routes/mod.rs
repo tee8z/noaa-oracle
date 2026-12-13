@@ -14,7 +14,8 @@ pub mod window_compatibility;
 
 pub use events::{
     Base64Pubkey, Pubkey, add_event_entries, create_event, current_lines, get_event,
-    get_event_entry, get_npub, get_pubkey, line_history, list_events, list_sources, update_data,
+    get_event_entry, get_event_rounds, get_npub, get_pubkey, line_history, list_events,
+    list_sources, submit_streak_pick, update_data,
 };
 pub use files::{Files, download, files, upload};
 pub use health::{health, healthy, ready};
