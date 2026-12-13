@@ -573,4 +573,124 @@ mod tests {
         let error = ws.receive().await.unwrap_err();
         assert_eq!(error, "relay message too large");
     }
+
+    #[tokio::test]
+    async fn framing_length_boundaries_handshake_limits_and_ok_filtering() {
+        // Handshake head boundaries: > 1040 bytes succeeds, exact MAX_HANDSHAKE_BYTES before
+        // \r\n\r\n succeeds (kills * -> +, * -> /, > -> ==, > -> >=), > MAX_HANDSHAKE_BYTES fails.
+        let mut medium = vec![b'a'; 2_000];
+        medium.extend_from_slice(b"\r\n\r\n");
+        let mut slice = medium.as_slice();
+        assert_eq!(read_head(&mut slice).await.unwrap().0.len(), 2_000);
+
+        let mut exact = vec![b'b'; MAX_HANDSHAKE_BYTES];
+        exact.extend_from_slice(b"\r\n\r\n");
+        let mut slice = exact.as_slice();
+        assert_eq!(
+            read_head(&mut slice).await.unwrap().0.len(),
+            MAX_HANDSHAKE_BYTES
+        );
+
+        let mut too_big = vec![b'c'; MAX_HANDSHAKE_BYTES + 2_048];
+        too_big.extend_from_slice(b"\r\n\r\n");
+        let mut slice = too_big.as_slice();
+        assert!(read_head(&mut slice).await.is_err());
+
+        // check_upgrade_head rejects bad status and wrong accept key.
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let ok_head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {}",
+            accept_key(key)
+        );
+        assert!(check_upgrade_head(&ok_head, key).is_ok());
+        assert!(check_upgrade_head("HTTP/1.1 400 Bad Request", key).is_err());
+        assert!(
+            check_upgrade_head(
+                "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: wrong",
+                key
+            )
+            .is_err()
+        );
+
+        // WebSocket::send length encodings (< 126, == 126, == u16::MAX, == u16::MAX + 1)
+        // and WebSocket::receive for 64-bit length frames and > 2048 byte payloads.
+        for len in [
+            5usize,
+            126,
+            3_000,
+            usize::from(u16::MAX),
+            usize::from(u16::MAX) + 1,
+        ] {
+            let payload = vec![b'x'; len];
+            let (server_io, client_io) = tokio::io::duplex(len + 64);
+            let mut client = WebSocket {
+                stream: Box::new(client_io),
+                pending: Vec::new(),
+                masked: true,
+            };
+            let mut server = WebSocket {
+                stream: Box::new(server_io),
+                pending: Vec::new(),
+                masked: false,
+            };
+            let send_payload = payload.clone();
+            let sender = tokio::spawn(async move {
+                client.send(TEXT, &send_payload).await.unwrap();
+            });
+            let received = server.receive().await.unwrap();
+            sender.await.unwrap();
+            assert_eq!(received.len(), len);
+        }
+
+        // Inspect raw wire header for 64-bit frame to kill `mask_bit | 127` -> `&`.
+        {
+            let len = usize::from(u16::MAX) + 1;
+            let (mut reader, writer) = tokio::io::duplex(len + 64);
+            let mut client = WebSocket {
+                stream: Box::new(writer),
+                pending: Vec::new(),
+                masked: true,
+            };
+            let payload = vec![b'y'; len];
+            let sender = tokio::spawn(async move {
+                client.send(TEXT, &payload).await.unwrap();
+            });
+            let mut hdr = [0u8; 10];
+            reader.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x80 | TEXT);
+            assert_eq!(hdr[1], 0x80 | 127);
+            assert_eq!(
+                u64::from_be_bytes(hdr[2..10].try_into().unwrap()),
+                len as u64
+            );
+            drop(reader);
+            let _ = sender.await;
+        }
+
+        // WebSocket::accepted skips OK for a different event_id and NOTICE for the same event_id.
+        let (server_io, client_io) = tokio::io::duplex(1024);
+        let mut server = WebSocket {
+            stream: Box::new(server_io),
+            pending: Vec::new(),
+            masked: false,
+        };
+        let mut client = WebSocket {
+            stream: Box::new(client_io),
+            pending: Vec::new(),
+            masked: true,
+        };
+        server
+            .send(TEXT, br#"["OK","other-id",false,"wrong event"]"#)
+            .await
+            .unwrap();
+        server
+            .send(TEXT, br#"["NOTICE","target-id",false,"not an ok"]"#)
+            .await
+            .unwrap();
+        server
+            .send(TEXT, br#"["OK","target-id",true,""]"#)
+            .await
+            .unwrap();
+        assert_eq!(client.accepted("target-id").await.unwrap(), Ok(()));
+    }
 }

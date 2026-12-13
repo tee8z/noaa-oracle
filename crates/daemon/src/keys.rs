@@ -139,4 +139,37 @@ mod tests {
             Err(KeyError::Extension { .. })
         ));
     }
+
+    #[test]
+    fn load_or_create_reports_non_not_found_metadata_error_as_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        let nested = file.join("daemon.pem");
+        assert!(matches!(
+            load_or_create(&nested),
+            Err(KeyError::Read { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_enforces_exact_max_key_file_bytes_boundary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let at_limit = directory.path().join("at_limit.pem");
+        fs::write(&at_limit, vec![b'a'; MAX_KEY_FILE_BYTES as usize]).unwrap();
+        fs::set_permissions(&at_limit, fs::Permissions::from_mode(0o000)).unwrap();
+        let at_limit_res = load_or_create(&at_limit);
+        fs::set_permissions(&at_limit, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(at_limit_res, Err(KeyError::Read { .. })));
+
+        let over_limit = directory.path().join("over_limit.pem");
+        fs::write(&over_limit, vec![b'a'; MAX_KEY_FILE_BYTES as usize + 1]).unwrap();
+        fs::set_permissions(&over_limit, fs::Permissions::from_mode(0o000)).unwrap();
+        let over_limit_res = load_or_create(&over_limit);
+        fs::set_permissions(&over_limit, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(over_limit_res, Err(KeyError::Format { .. })));
+    }
 }

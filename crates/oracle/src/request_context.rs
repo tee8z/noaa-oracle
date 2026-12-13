@@ -422,10 +422,12 @@ mod tests {
     #[tokio::test]
     async fn lines_logged_inside_a_request_carry_its_id() {
         assert_eq!(log_suffix("oracle"), "");
+        assert_eq!(current_rid(), None);
         let context = settings(&[]).context(None, &HeaderMap::new());
         let rid = context.rid.clone();
         CURRENT
             .scope(context, async {
+                assert_eq!(current_rid().as_deref(), Some(rid.as_str()));
                 assert_eq!(log_suffix("oracle::routes"), format!(" rid={rid}"));
                 assert_eq!(log_suffix("http"), "");
                 assert_eq!(log_suffix("ui_event"), "");

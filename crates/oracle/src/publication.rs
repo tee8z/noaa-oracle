@@ -620,3 +620,275 @@ impl<T: Transport, R: Records> Publisher<T, R> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::{
+        events::CreateEvent,
+        scoring::ScoringRules,
+        signing::SigningKey,
+        sources::{
+            Metric, ObservationWindow, OutcomeSource, ParRule, Reading, SourceError, SourceId,
+            Sources,
+        },
+        statement::{
+            ObservationTerms, Outcomes as StatementOutcomes, RankingOutcomes, Statement, Terms,
+        },
+    };
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use time::{Duration, OffsetDateTime};
+    use tokio_util::sync::CancellationToken;
+
+    struct StubSource;
+
+    #[async_trait]
+    impl OutcomeSource for StubSource {
+        fn id(&self) -> SourceId {
+            SourceId::new("stub")
+        }
+
+        fn metrics(&self) -> &'static [Metric] {
+            &[Metric {
+                id: "temp_high",
+                par: ParRule::Exact,
+                calibrated: true,
+            }]
+        }
+
+        fn validate_target(&self, _target: &str) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        async fn readings(
+            &self,
+            _window: ObservationWindow,
+            _targets: &[String],
+        ) -> Result<Vec<Reading>, SourceError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn record_verify_enforces_every_outcome_bound_and_statement_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let oracle = SigningKey::load_or_create(&dir.path().join("oracle.pem")).unwrap();
+        let event_id = Uuid::now_v7();
+        let nonce = oracle.new_event_nonce(event_id);
+        let signing_date = 1_790_000_000i64;
+        let expiry = 1_790_086_400u32;
+        let base = |entries: usize, places: usize| {
+            Record::announcement(
+                event_id,
+                Point::from(oracle.public_key()),
+                nonce.point,
+                signing_date,
+                Some(expiry),
+                Outcomes::Ranking { entries, places },
+                &[],
+            )
+        };
+
+        // Valid upper bound: places == MAX_PLACES (5), entries = 6 (721 outcomes).
+        assert_eq!(base(6, crate::events::MAX_PLACES).verify(), Ok(None));
+
+        // Individual bound violations (each triggers only one || clause):
+        // 1. entries > MAX_ENTRIES while places == 1.
+        assert!(matches!(
+            base(crate::events::MAX_ENTRIES + 1, 1).verify(),
+            Err(RecordError::Content(_))
+        ));
+        // 2. places == 0.
+        assert!(matches!(base(3, 0).verify(), Err(RecordError::Content(_))));
+        // 3. places > MAX_PLACES (6 > 5) with entries = 7 (5041 <= MAX_OUTCOMES).
+        assert!(matches!(
+            base(crate::events::MAX_PLACES + 2, crate::events::MAX_PLACES + 1).verify(),
+            Err(RecordError::Content(_))
+        ));
+        // 4. places == entries.
+        assert!(matches!(base(3, 3).verify(), Err(RecordError::Content(_))));
+        // 5. outcome_count > MAX_OUTCOMES (15*14*13*12 + 1 = 32761 > 20000).
+        assert!(matches!(base(15, 4).verify(), Err(RecordError::Content(_))));
+
+        // Statement with mismatched number_of_places_win only (entries match).
+        let mut mismatch_places = base(3, 2);
+        mismatch_places.statement = Some(oracle.sign_statement(Statement {
+            event_id,
+            signing_date,
+            expiry,
+            nonce_point: nonce.point,
+            outcomes: StatementOutcomes::Ranking(RankingOutcomes {
+                number_of_places_win: 1,
+                entry_ids: (1..=3).map(Uuid::from_u128).collect(),
+            }),
+            terms: Terms::Observation(ObservationTerms {
+                source: "noaa_weather".into(),
+                start_observation_date: signing_date - 86_400,
+                end_observation_date: signing_date,
+                targets: vec!["KORD".into()],
+                scoring_fields: vec!["temp_high".into()],
+                number_of_values_per_entry: 1,
+                scoring_rules: ScoringRules::Fixed,
+                lines: vec![],
+            }),
+        }));
+        assert_eq!(
+            mismatch_places.verify(),
+            Err(RecordError::StatementMismatch)
+        );
+    }
+
+    struct FailingAndPresentRecords {
+        present: (Uuid, Record),
+        failing: Uuid,
+    }
+
+    impl Records for FailingAndPresentRecords {
+        async fn record(&self, event_id: Uuid) -> Result<Option<Record>, String> {
+            if event_id == self.present.0 {
+                Ok(Some(self.present.1.clone()))
+            } else if event_id == self.failing {
+                Err("db error".into())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingTransport(Mutex<Vec<(String, usize)>>);
+
+    impl Transport for RecordingTransport {
+        async fn publish(
+            &self,
+            relay: &str,
+            events: &[NostrEvent],
+        ) -> Result<Vec<Result<(), String>>, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((relay.to_owned(), events.len()));
+            Ok(vec![Ok(()); events.len()])
+        }
+    }
+
+    #[tokio::test]
+    async fn oracle_record_queue_recent_and_mixed_run_pass_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (database, writer) = Database::open(dir.path()).await.unwrap();
+        let shutdown = CancellationToken::new();
+        let writer = tokio::spawn(writer.run(shutdown.clone()));
+
+        let sources = Sources::new(Arc::new(StubSource), []);
+        let now = OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap();
+        let clock: Clock = Arc::new(move || now);
+        let oracle = Arc::new(
+            Oracle::new(
+                database.clone(),
+                sources,
+                &dir.path().join("oracle.pem"),
+                clock.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let coord = Keys::generate();
+        let make_event = |offset_hours: i64| CreateEvent {
+            id: Uuid::now_v7(),
+            start_observation_date: now + Duration::hours(offset_hours),
+            end_observation_date: now + Duration::hours(offset_hours + 24),
+            signing_date: now + Duration::hours(offset_hours + 25),
+            source: None,
+            locations: vec!["KORD".into()],
+            number_of_values_per_entry: 1,
+            total_allowed_entries: 3,
+            number_of_places_win: 1,
+            scoring_fields: Some(vec!["temp_high".into()]),
+            unlisted: false,
+            scoring_rules: None,
+            lines_from_event: None,
+            streak: None,
+        };
+        let first = oracle
+            .create_event(coord.public_key(), make_event(1))
+            .await
+            .unwrap();
+        let _second = oracle
+            .create_event(coord.public_key(), make_event(2))
+            .await
+            .unwrap();
+
+        // <impl Records for Oracle>::record returns Some for existing and None for missing.
+        let loaded = Records::record(oracle.as_ref(), first.id)
+            .await
+            .unwrap()
+            .expect("existing event record");
+        assert_eq!(loaded.event_id, first.id);
+        assert!(
+            Records::record(oracle.as_ref(), Uuid::now_v7())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Publisher::queue_recent queues both events for both relays (4 rows, not 0 or 1).
+        let relays = vec!["wss://a.example.com".into(), "wss://b.example.com".into()];
+        let key_path = dir.path().join("nostr.pem");
+        let publisher = Publisher::new(
+            database.clone(),
+            oracle.clone(),
+            PublishingKey::load_or_create(&key_path).unwrap(),
+            relays.clone(),
+            "https://oracle.example.com".into(),
+            RecordingTransport::default(),
+            clock.clone(),
+        );
+        let queued = publisher.queue_recent(7).await.unwrap();
+        assert_eq!(queued, 4);
+        assert_eq!(publisher.backlog().await.unwrap(), 4);
+
+        // Mixed run_pass with a present event, a missing event (dropped), and a failing record build.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (db2, writer2) = Database::open(dir2.path()).await.unwrap();
+        let shutdown2 = CancellationToken::new();
+        let writer2 = tokio::spawn(writer2.run(shutdown2.clone()));
+        let missing_id = Uuid::now_v7();
+        let failing_id = Uuid::now_v7();
+        let one_relay = vec!["wss://a.example.com".into()];
+        for id in [first.id, missing_id, failing_id] {
+            db2.queue_publication(
+                id,
+                Stage::Announced,
+                one_relay.clone(),
+                now.unix_timestamp(),
+            )
+            .await
+            .unwrap();
+        }
+        let mixed = Publisher::new(
+            db2.clone(),
+            Arc::new(FailingAndPresentRecords {
+                present: (first.id, loaded),
+                failing: failing_id,
+            }),
+            PublishingKey::load_or_create(&dir2.path().join("nostr2.pem")).unwrap(),
+            one_relay,
+            "https://oracle.example.com".into(),
+            RecordingTransport::default(),
+            clock,
+        );
+        let summary = mixed.run_pass().await.unwrap();
+        // Present event is still published even when a missing event is dropped in the same pass,
+        // and the build error is recorded as a failure.
+        assert_eq!(summary.published, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(mixed.backlog().await.unwrap(), 1);
+
+        shutdown.cancel();
+        writer.await.unwrap().unwrap();
+        shutdown2.cancel();
+        writer2.await.unwrap().unwrap();
+    }
+}

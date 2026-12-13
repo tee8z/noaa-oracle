@@ -399,4 +399,59 @@ mod tests {
         let parsed = NostrPublicKey::parse(&npub).unwrap();
         assert_eq!(parsed.to_bytes(), key.x_only_public_key().serialize());
     }
+
+    #[test]
+    fn drop_erases_the_in_memory_secret() {
+        let secret = SecretKey::from_byte_array([7u8; 32]).unwrap();
+        let mut key = std::mem::ManuallyDrop::new(SigningKey::from_secret(secret));
+        let before = key.secret.secret_bytes();
+        // SAFETY: `key` is never dropped again, and `SecretKey::non_secure_erase` leaves
+        // `secret` in a valid `SecretKey` state.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut key);
+        }
+        assert_ne!(key.secret.secret_bytes(), before);
+    }
+
+    #[test]
+    fn load_or_create_propagates_non_not_found_metadata_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = directory.path().join("not_a_dir");
+        fs::write(&blocker, b"file").unwrap();
+        let nested = blocker.join("oracle.pem");
+        assert!(matches!(
+            SigningKey::load_or_create(&nested),
+            Err(KeyError::Read { .. })
+        ));
+    }
+
+    #[test]
+    fn key_file_size_limit_allows_exact_max_and_rejects_one_byte_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let write_private = |name: &str, len: usize| {
+            let path = directory.path().join(name);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
+                .open(&path)
+                .unwrap()
+                .write_all(&vec![b'x'; len])
+                .unwrap();
+            path
+        };
+
+        let exact = write_private("exact.pem", MAX_KEY_FILE_BYTES as usize);
+        assert!(matches!(
+            SigningKey::load_or_create(&exact),
+            Err(KeyError::Format { .. })
+        ));
+
+        let too_large = write_private("too_large.pem", MAX_KEY_FILE_BYTES as usize + 1);
+        assert!(matches!(
+            SigningKey::load_or_create(&too_large),
+            Err(KeyError::TooLarge { .. })
+        ));
+    }
 }

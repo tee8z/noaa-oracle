@@ -1428,4 +1428,177 @@ mod tests {
             assert_eq!(rows[0].snow_amt, expected.map(|_| 0.0), "{name}");
         }
     }
+
+    #[test]
+    fn chain_gaps_times_totals_phase_extremes_and_sampled_boundaries() {
+        let t0 = datetime!(2026-01-17 00:00 UTC);
+        let t1 = t0 + Duration::HOUR;
+
+        // chain: zero-length interval is dropped even when start == end.
+        assert_eq!(
+            chain(
+                vec![Interval {
+                    start: t0,
+                    end: t0,
+                    amount: 0.5
+                }],
+                t0,
+                t0
+            ),
+            None
+        );
+
+        // report_gaps and times_sample_window: report strictly at end is excluded.
+        assert_eq!(report_gaps([t1].into_iter(), t0, t1), Err(Shortfall::Empty));
+        assert!(!times_sample_window([t1], t0, t1));
+        assert!(!times_sample_window([], t0, t1));
+
+        // times_sample_window exact MAX_REPORT_GAP and MISSED_REPORT_GAP boundaries.
+        assert!(times_sample_window(
+            [t0 + MAX_REPORT_GAP],
+            t0,
+            t0 + Duration::hours(3)
+        ));
+        let mut long_times = vec![t0 + MISSED_REPORT_GAP];
+        for mins in (210..720).step_by(60) {
+            long_times.push(t0 + Duration::minutes(mins));
+        }
+        assert!(times_sample_window(
+            long_times,
+            t0,
+            t0 + Duration::hours(12)
+        ));
+
+        // totals: ice amount must be 0.0 on positive rain; reject negative/infinite; cumulative equality and 1e-6; unanchored gap > 75m.
+        let rain_reports = [
+            report(-60, true, 0.0),
+            report(0, true, 0.0),
+            report(60, true, 0.3),
+        ];
+        let rain_totals = totals(&rain_reports, rain_reports[1].time, rain_reports[2].time);
+        assert_eq!(rain_totals.rain, Some(0.3));
+        assert_eq!(rain_totals.ice, Some(0.0));
+
+        let neg_reports = [
+            report(-60, true, 0.0),
+            report(0, true, 0.0),
+            report(60, true, -0.1),
+        ];
+        assert_eq!(
+            totals(&neg_reports, neg_reports[1].time, neg_reports[2].time).rain,
+            None
+        );
+
+        let inf_reports = [
+            report(-60, true, 0.0),
+            report(0, true, 0.0),
+            report(60, true, f64::INFINITY),
+        ];
+        assert_eq!(
+            totals(&inf_reports, inf_reports[1].time, inf_reports[2].time).snow,
+            None
+        );
+
+        let flat_cum = [
+            report(-60, true, 0.0),
+            report(0, true, 0.0),
+            report(20, false, 0.2),
+            report(60, true, 0.2),
+        ];
+        assert_eq!(
+            totals(&flat_cum, flat_cum[1].time, flat_cum[3].time).rain,
+            Some(0.2)
+        );
+
+        let eps_cum = [
+            report(-60, true, 0.0),
+            report(0, true, 0.0),
+            report(20, false, 1e-6),
+            report(60, true, 0.0),
+        ];
+        assert_eq!(
+            totals(&eps_cum, eps_cum[1].time, eps_cum[3].time).rain,
+            Some(0.0)
+        );
+
+        let long_gap_anchor = [
+            report(-120, true, 0.0),
+            report(0, true, 0.0),
+            report(30, false, 0.1),
+        ];
+        assert_eq!(
+            totals(
+                &long_gap_anchor,
+                long_gap_anchor[1].time,
+                long_gap_anchor[2].time
+            )
+            .rain,
+            None
+        );
+
+        // phase_window: unverified closing, gap > MAX_REPORT_GAP, exact gap == MAX_REPORT_GAP.
+        let mut unverified_closing = [report(0, true, 0.0), report(60, true, 0.0)];
+        unverified_closing[1].verified = false;
+        assert_eq!(phase_window(&unverified_closing, t0, t1), None);
+
+        let stale_anchor = [report(-100, true, 0.0), report(60, true, 0.0)];
+        assert_eq!(phase_window(&stale_anchor, t0, t1), None);
+
+        let exact_anchor = [report(-90, true, 0.0), report(60, true, 0.0)];
+        assert_eq!(
+            phase_window(&exact_anchor, t0, t1),
+            Some((exact_anchor[0].time, exact_anchor[1].time))
+        );
+
+        // phase_clear ignores frozen weather strictly after end.
+        let mut snow_after = report(90, true, 0.0);
+        snow_after.raw = "METAR KORD 170130Z 18005KT 10SM SN 00/M01 RMK AO2".into();
+        let clear_reports = [report(0, true, 0.0), report(60, true, 0.0), snow_after];
+        assert!(phase_clear(&clear_reports, (t0, t1)));
+
+        // Extremes::value handles wind_speed.
+        let wind_pair = super::super::Decisive {
+            station_id: "KORD".into(),
+            metric: "wind_speed".into(),
+            baseline: 10.0,
+            lower: -5.0,
+            upper: 5.0,
+            unit: crate::routes::TemperatureUnit::Fahrenheit,
+        };
+        let ext = Extremes {
+            wind_speed: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(ext.value(&wind_pair), Some(42.0));
+
+        // sampled(): unverified report exactly at requirement.end is not counted in dropped.
+        let req = coverage::Requirement {
+            start: t0,
+            end: t0 + Duration::hours(3),
+            stations: vec!["KORD".into()],
+            collected_after: t0 + Duration::hours(4),
+            groups: vec!["temperature"],
+            metrics: vec!["temp_high".into()],
+            decisive: vec![],
+        };
+        let mut reps: Vec<Report> = [30, 90, 150, 180]
+            .into_iter()
+            .map(|m| {
+                let mut r = report(m, true, 0.0);
+                r.temperature = false;
+                r
+            })
+            .collect();
+        reps[3].verified = false;
+        let err = sampled("KORD", &reps, &req, None).unwrap_err();
+        match err {
+            Error::ObservationCoverage { reason, .. } => {
+                assert!(
+                    reason.contains("(0 unverified reports left out;"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected ObservationCoverage, got {other:?}"),
+        }
+    }
 }

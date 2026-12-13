@@ -723,4 +723,46 @@ mod tests {
         let parsed: Cli = toml::from_str("host = \"0.0.0.0\"\nport = 9900").unwrap();
         assert_eq!(parsed.port, Some(9900));
     }
+
+    #[test]
+    fn s3_storage_ignores_empty_bucket_and_endpoint() {
+        let with_endpoint = Cli {
+            s3_bucket: Some("weather-bucket".into()),
+            s3_endpoint: Some("http://127.0.0.1:9000".into()),
+            ..Cli::default()
+        }
+        .configuration()
+        .unwrap();
+        assert_eq!(
+            with_endpoint.storage,
+            Storage::S3 {
+                bucket: "weather-bucket".into(),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+            }
+        );
+
+        let empty_endpoint = Cli {
+            s3_bucket: Some("weather-bucket".into()),
+            s3_endpoint: Some(String::new()),
+            ..Cli::default()
+        }
+        .configuration()
+        .unwrap();
+        assert_eq!(
+            empty_endpoint.storage,
+            Storage::S3 {
+                bucket: "weather-bucket".into(),
+                endpoint: None,
+            }
+        );
+
+        let empty_bucket = Cli {
+            s3_bucket: Some(String::new()),
+            s3_endpoint: Some("http://127.0.0.1:9000".into()),
+            ..Cli::default()
+        }
+        .configuration()
+        .unwrap();
+        assert_eq!(empty_bucket.storage, Storage::Local);
+    }
 }

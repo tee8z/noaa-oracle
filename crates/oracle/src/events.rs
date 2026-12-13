@@ -2118,4 +2118,95 @@ mod tests {
             assert_eq!(ValueOptions::from_storage(option.as_str()), Some(option));
         }
     }
+
+    #[test]
+    fn event_build_boundaries_status_as_str_settlement_block_and_weather_from_readings() {
+        // end_observation_date == signing_date is valid (kills > -> >=).
+        let mut exact_dates = event(3, 1);
+        exact_dates.signing_date = exact_dates.end_observation_date;
+        assert!(build(exact_dates).is_ok());
+
+        // Location count boundaries: MAX_LOCATIONS passes, MAX_LOCATIONS + 1 and empty fail.
+        let stations = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|i| {
+                    format!(
+                        "KA{}{}",
+                        (b'A' + (i / 26) as u8) as char,
+                        (b'A' + (i % 26) as u8) as char
+                    )
+                })
+                .collect()
+        };
+        let mut at_max = event(3, 1);
+        at_max.locations = stations(MAX_LOCATIONS);
+        assert!(build(at_max).is_ok());
+
+        let mut over_max = event(3, 1);
+        over_max.locations = stations(MAX_LOCATIONS + 1);
+        assert!(matches!(build(over_max), Err(EventRejection::Locations)));
+
+        let mut empty_locs = event(3, 1);
+        empty_locs.locations = vec![];
+        assert!(matches!(build(empty_locs), Err(EventRejection::Locations)));
+
+        // EventStatus::as_str & Display.
+        assert_eq!(EventStatus::Live.as_str(), "live");
+        assert_eq!(EventStatus::Running.as_str(), "running");
+        assert_eq!(EventStatus::Completed.as_str(), "completed");
+        assert_eq!(EventStatus::Signed.as_str(), "signed");
+        assert_eq!(EventStatus::Signed.to_string(), "signed");
+
+        // SettlementBlock::is_final.
+        let now = OffsetDateTime::now_utc();
+        assert!(
+            SettlementBlock {
+                code: BASELINE_UNAVAILABLE.into(),
+                message: "missing".into(),
+                checked_at: now,
+            }
+            .is_final()
+        );
+        assert!(
+            !SettlementBlock {
+                code: AWAITING_COLLECTION.into(),
+                message: "waiting".into(),
+                checked_at: now,
+            }
+            .is_final()
+        );
+
+        // weather_from_readings builds Observed when both temp_low and temp_high are observed.
+        let readings = vec![
+            Reading {
+                target: "KORD".into(),
+                metric: noaa::TEMP_LOW.into(),
+                baseline: Some(50.2),
+                observed: Some(51.6),
+            },
+            Reading {
+                target: "KORD".into(),
+                metric: noaa::TEMP_HIGH.into(),
+                baseline: Some(72.4),
+                observed: Some(74.8),
+            },
+            Reading {
+                target: "KORD".into(),
+                metric: noaa::WIND_SPEED.into(),
+                baseline: Some(10.0),
+                observed: Some(12.2),
+            },
+        ];
+        let weather = weather_from_readings(&["KORD".into()], &readings, now);
+        assert_eq!(weather.len(), 1);
+        assert_eq!(
+            weather[0].observed,
+            Some(Observed {
+                date: now,
+                temp_low: 52,
+                temp_high: 75,
+                wind_speed: Some(12),
+            })
+        );
+    }
 }

@@ -897,6 +897,168 @@ mod tests {
         assert!(!station.current(24, NOW - Duration::SECOND));
         station.last_report = (NOW - MAX_REPORT_AGE).format(&Rfc3339).unwrap();
         assert!(!station.current(24, NOW));
+
+        station.last_report = (NOW - Duration::minutes(10)).format(&Rfc3339).unwrap();
+        station.forecast_through = (NOW + Duration::hours(12)).format(&Rfc3339).unwrap();
+        assert!(!station.current(24, NOW));
+    }
+
+    #[test]
+    fn clean_day_recent_window_timeline_and_judge_exact_boundaries() {
+        // clean_day: hourly reports starting exactly at day midnight with window_hours == 1.
+        let day = datetime!(2026-01-16 00:00 UTC);
+        let on_hour: Vec<Report> = (0..24)
+            .map(|h| Report {
+                time: day + Duration::hours(h),
+                temperature: true,
+            })
+            .collect();
+        assert!(clean_day(&on_hour, day, 1));
+
+        // recent_window: exact start boundary and report strictly before start.
+        let rw_start = datetime!(2026-01-16 00:00 UTC);
+        let rw_end = datetime!(2026-01-16 01:00 UTC);
+        assert_eq!(
+            recent_window(
+                &[
+                    Report {
+                        time: rw_start,
+                        temperature: true
+                    },
+                    Report {
+                        time: rw_end,
+                        temperature: true
+                    }
+                ],
+                rw_start,
+                rw_end
+            ),
+            (true, 3600)
+        );
+        assert_eq!(
+            recent_window(
+                &[
+                    Report {
+                        time: rw_start - Duration::minutes(30),
+                        temperature: true
+                    },
+                    Report {
+                        time: rw_start + Duration::minutes(30),
+                        temperature: true
+                    }
+                ],
+                rw_start,
+                rw_end
+            ),
+            (true, 1800)
+        );
+
+        // Timeline::estimated_bytes and Timeline::report_count.
+        let mut r1 = Vec::with_capacity(4);
+        for i in 0..3 {
+            r1.push(Report {
+                time: day + Duration::hours(i),
+                temperature: true,
+            });
+        }
+        let mut r2 = Vec::with_capacity(5);
+        for i in 0..4 {
+            r2.push(Report {
+                time: day + Duration::hours(i),
+                temperature: true,
+            });
+        }
+        let mut k1 = String::with_capacity(10);
+        k1.push_str("KORD");
+        let mut k2 = String::with_capacity(12);
+        k2.push_str("KDEN");
+        let mut f1 = String::with_capacity(14);
+        f1.push_str("KORD");
+        let mut f2 = String::with_capacity(16);
+        f2.push_str("KDEN");
+        let mut reports = BTreeMap::new();
+        reports.insert(k1, r1);
+        reports.insert(k2, r2);
+        let mut forecasts = BTreeMap::new();
+        forecasts.insert(f1, Some(NOW + Duration::days(1)));
+        forecasts.insert(f2, None);
+        let timeline = Timeline {
+            read_at: NOW,
+            days: 3,
+            reports,
+            forecasts,
+        };
+        assert_eq!(timeline.report_count(), 7);
+        let expected_bytes: usize = timeline
+            .reports
+            .iter()
+            .map(|(id, reps)| id.capacity() + reps.capacity() * std::mem::size_of::<Report>())
+            .sum::<usize>()
+            + timeline
+                .forecasts
+                .keys()
+                .map(|id| id.capacity() + std::mem::size_of::<Option<OffsetDateTime>>())
+                .sum::<usize>();
+        assert_eq!(timeline.estimated_bytes(), expected_bytes);
+
+        // judge(): report exactly at `first` is kept; report at `now` is excluded from last_report.
+        let first = judged_days(1, NOW)[0];
+        let boundary_timeline = Timeline {
+            read_at: NOW,
+            days: 1,
+            reports: [(
+                "KBND".to_string(),
+                vec![
+                    Report {
+                        time: first,
+                        temperature: true,
+                    },
+                    Report {
+                        time: NOW,
+                        temperature: true,
+                    },
+                ],
+            )]
+            .into(),
+            forecasts: BTreeMap::new(),
+        };
+        let judged = judge(&boundary_timeline, 1, 24, NOW);
+        assert_eq!(judged.len(), 1);
+        assert_eq!(judged[0].last_report, first);
+    }
+
+    #[tokio::test]
+    async fn eligibility_and_read_ahead_truncate_subseconds_and_look_back_a_day() {
+        let directory = tempfile::tempdir().unwrap();
+        // File published on `first` (2026-01-19): included by `first - 1d`, missed by `first + 1d`.
+        write(
+            &directory,
+            "observations_2026-01-19T12:00:00Z.parquet",
+            "SELECT 'KORD' AS station_id, strftime(ts, '%Y-%m-%dT%H:%M:%SZ') AS generated_at,
+                    10.0::DOUBLE AS temperature_value, 'celsius' AS temperature_unit_code,
+                    'METAR' AS metar_type,
+                    'METAR KORD ' || strftime(ts, '%d%H%MZ') || ' 09008KT 10SM 10/08 RMK AO2' AS raw_text,
+                    'validated' AS quality_status, 'metar-consistency-v1' AS validation_version,
+                    NULL::VARCHAR AS quality_reason, NULL::VARCHAR AS quality_metrics
+             FROM generate_series(TIMESTAMP '2026-01-19 00:53:00', TIMESTAMP '2026-01-19 11:53:00', INTERVAL 1 HOUR) AS hours(ts)",
+        );
+        let access = WeatherAccess::new(Arc::new(crate::file_access::FileAccess::new(
+            directory.path().to_string_lossy().into_owned(),
+        )));
+        let with_nanos = NOW + Duration::nanoseconds(500_000_000);
+        let judged = access.eligibility(1, 24, with_nanos).await.unwrap();
+        assert_eq!(judged.len(), 1);
+        assert_eq!(judged[0].coverage_checked_at, NOW);
+
+        let count = access.read_ahead_reports(with_nanos).await.unwrap();
+        assert_eq!(count, 12);
+        let held = access
+            .timeline
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("timeline held");
+        assert_eq!(held.read_at, NOW);
     }
 
     /// Corrected publications replace old conflicts, but conflicts or rejected

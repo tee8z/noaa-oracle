@@ -234,4 +234,33 @@ mod tests {
         assert_eq!(cache.get(&"b", 0), Cached::Missing);
         assert_eq!(cache.get(&"a", 0), Cached::Fresh(1));
     }
+
+    #[test]
+    fn exact_boundary_conditions_for_age_bytes_and_recent_keys() {
+        // Zero max_age is stale even when elapsed() == Duration::ZERO.
+        let mut zero_age = Cache::new(4, Duration::ZERO);
+        zero_age.insert("KORD", 1, 0);
+        zero_age.entries.get_mut(&"KORD").unwrap().built = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(zero_age.get(&"KORD", 0), Cached::Stale { .. }));
+
+        // An entry whose size equals max_bytes fits; two entries summing to exact max_bytes both stay.
+        let mut exact_single = Cache::with_byte_limit(10, Duration::from_secs(60), 12);
+        exact_single.insert_sized("full", 1, 0, 12);
+        assert_eq!(exact_single.get(&"full", 0), Cached::Fresh(1));
+        assert_eq!(exact_single.bytes(), 12);
+
+        let mut exact_pair = Cache::with_byte_limit(10, Duration::from_secs(60), 12);
+        exact_pair.insert_sized("a", 1, 0, 5);
+        exact_pair.insert_sized("b", 2, 0, 7);
+        assert_eq!(exact_pair.get(&"a", 0), Cached::Fresh(1));
+        assert_eq!(exact_pair.get(&"b", 0), Cached::Fresh(2));
+        assert_eq!(exact_pair.bytes(), 12);
+
+        // recent_keys(2) excludes an entry whose `used` equals `since` (uses - 2).
+        let mut recent = Cache::new(3, Duration::from_secs(60));
+        recent.insert("a", 1, 0);
+        recent.insert("b", 2, 0);
+        recent.insert("c", 3, 0);
+        assert_eq!(recent.recent_keys(2), vec!["c", "b"]);
+    }
 }

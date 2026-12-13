@@ -532,3 +532,480 @@ fn parse_product(
 #[cfg(test)]
 #[path = "shef_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+    use crate::WeatherStation;
+    use std::sync::Mutex;
+    use time::macros::datetime;
+    use tokio::io::AsyncWriteExt;
+
+    struct QueueFetcher {
+        replies: Mutex<VecDeque<Result<(u16, String)>>>,
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl QueueFetcher {
+        fn new(replies: Vec<Result<(u16, String)>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                urls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Fetcher for QueueFetcher {
+        async fn request(&self, url: &str) -> Result<(u16, String)> {
+            self.urls.lock().unwrap().push(url.into());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected RR7 request")
+        }
+    }
+
+    fn empty_output() -> ShefCollection {
+        ShefCollection {
+            version: "asos-shef-v1".into(),
+            requested_at: String::new(),
+            completed_at: String::new(),
+            supported_stations: Vec::new(),
+            rows: Vec::new(),
+            sources: BTreeMap::new(),
+            issues: Vec::new(),
+        }
+    }
+
+    fn station(id: &str, iata: &str) -> WeatherStation {
+        WeatherStation {
+            station_id: id.into(),
+            station_name: id.into(),
+            state: "NY".into(),
+            iata_id: iata.into(),
+            elevation_m: None,
+            latitude: "40.78".into(),
+            longitude: "-73.97".into(),
+            reports_metar: true,
+        }
+    }
+
+    #[test]
+    fn budget_constant_valid_id_and_parse_product_window_bounds() {
+        assert_eq!(COLLECTION_BUDGET, StdDuration::from_secs(600));
+
+        assert!(valid_id("01234567-89ab-cdef-0123-456789abcdef"));
+        assert!(!valid_id("01234567-89ab-cdef-0123-456789abcde"));
+        assert!(!valid_id("01234567_89ab-cdef-0123-456789abcdef"));
+
+        let catalog = "<response><data_source name=\"station\"/><errors/><warnings/><data num_results=\"1\"><Station><station_id>KNYC</station_id><iata_id>NYC</iata_id><country>US</country></Station></data></response>";
+        let aliases = noaa_oracle_core::shef::catalog_aliases(catalog).unwrap();
+        let selected: BTreeMap<String, String> = [("NYC".into(), "KNYC".into())].into();
+        let body = include_str!("testdata/rr7-nyc-positive.json");
+        let id = "458b17e0-d6d0-401a-9ddd-436d4fb0b137";
+        let issued = datetime!(2026-09-27 06:00:00 UTC);
+
+        // Row end is 2026-09-27T06:00:00Z.
+        let at_start = parse_product(
+            body,
+            id,
+            issued,
+            &aliases,
+            &selected,
+            datetime!(2026-09-27 06:00:00 UTC),
+            datetime!(2026-09-27 09:00:00 UTC),
+            "https://api.weather.gov/products/1",
+            "hash",
+            issued,
+            "map",
+        )
+        .unwrap();
+        assert!(at_start.is_empty());
+
+        let at_end = parse_product(
+            body,
+            id,
+            issued,
+            &aliases,
+            &selected,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 06:00:00 UTC),
+            "https://api.weather.gov/products/1",
+            "hash",
+            issued,
+            "map",
+        )
+        .unwrap();
+        assert_eq!(at_end.len(), 1);
+
+        let after_end = parse_product(
+            body,
+            id,
+            issued,
+            &aliases,
+            &selected,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 05:59:59 UTC),
+            "https://api.weather.gov/products/1",
+            "hash",
+            issued,
+            "map",
+        )
+        .unwrap();
+        assert!(after_end.is_empty());
+    }
+
+    #[tokio::test]
+    async fn xml_fetcher_shef_request_returns_status_and_body() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rr7", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .await;
+        });
+        let limiter = Arc::new(tokio::sync::Mutex::new(crate::RateLimiter::new(
+            5,
+            StdDuration::from_secs(1),
+        )));
+        let fetcher = XmlFetcher::new(
+            slog::Logger::root(slog::Discard, slog::o!()),
+            "test",
+            limiter,
+        )
+        .unwrap();
+        let reply = Fetcher::request(&fetcher, &url).await.unwrap();
+        assert_eq!(reply, (200, "{\"ok\":true}".to_string()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_state_get_enforces_exact_byte_deadline_and_spacing_bounds() {
+        let now = tokio::time::Instant::now();
+
+        // Exact BODY_BUDGET with empty response succeeds and advances next_request forward.
+        let mock = QueueFetcher::new(vec![Ok((200, String::new()))]);
+        let mut fetch = FetchState {
+            fetcher: &mock,
+            deadline: now + StdDuration::from_secs(120),
+            next_request: now,
+            spacing: StdDuration::from_secs(60),
+            requests: 0,
+            max_requests: 5,
+            bytes: BODY_BUDGET,
+        };
+        let mut output = empty_output();
+        assert!(
+            fetch
+                .get("https://api.weather.gov/a", &mut output)
+                .await
+                .is_ok()
+        );
+        assert!(fetch.next_request >= now + StdDuration::from_secs(30));
+
+        // Pre-call bytes > BODY_BUDGET rejects before invoking fetcher.
+        let mock = QueueFetcher::new(vec![]);
+        let mut fetch = FetchState {
+            fetcher: &mock,
+            deadline: now + StdDuration::from_secs(60),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: BODY_BUDGET + 1,
+        };
+        let err = fetch
+            .get("https://api.weather.gov/a", &mut output)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<FetchProblem>().unwrap().kind, "budget");
+
+        // Post-call bytes > BODY_BUDGET rejects when body pushes total past budget.
+        let mock = QueueFetcher::new(vec![Ok((200, "hello".into()))]);
+        let mut fetch = FetchState {
+            fetcher: &mock,
+            deadline: now + StdDuration::from_secs(60),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: BODY_BUDGET - 2,
+        };
+        let err = fetch
+            .get("https://api.weather.gov/a", &mut output)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<FetchProblem>().unwrap().kind, "budget");
+
+        // Expired deadline with next_request < deadline rejects via Instant::now() >= deadline.
+        let mock = QueueFetcher::new(vec![]);
+        let expired_deadline = tokio::time::Instant::now();
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+        let past_next = expired_deadline
+            .checked_sub(StdDuration::from_secs(1))
+            .unwrap_or(expired_deadline);
+        let mut fetch = FetchState {
+            fetcher: &mock,
+            deadline: expired_deadline,
+            next_request: past_next,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: 0,
+        };
+        let err = fetch
+            .get("https://api.weather.gov/a", &mut output)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<FetchProblem>().unwrap().kind, "budget");
+    }
+
+    #[tokio::test]
+    async fn collect_with_and_collect_inner_cover_bounds_mapping_split_and_remaining() {
+        let nyc_stations = CityWeather {
+            city_data: [("KNYC".into(), station("KNYC", "NYC"))].into(),
+        };
+        let catalog = StationCatalogEvidence {
+            raw_xml: "<response><data_source name=\"station\"/><errors/><warnings/><data num_results=\"1\"><Station><station_id>KNYC</station_id><iata_id>NYC</iata_id><country>US</country></Station></data></response>".into(),
+            received_at: datetime!(2026-09-27 07:00:00 UTC),
+        };
+
+        // collect_with subtracts 1 second from started_at for window_end.
+        let mock = QueueFetcher::new(vec![Err(anyhow!("down"))]);
+        let col = collect_with(
+            &mock,
+            &nyc_stations,
+            &catalog,
+            datetime!(2026-09-27 07:00:00.5 UTC),
+            3,
+            StdDuration::ZERO,
+            StdDuration::from_secs(5),
+            5,
+        )
+        .await;
+        assert_eq!(col.issues[0].window_end, "2026-09-27T06:59:59Z");
+
+        // collect_inner catalog byte boundary: == BODY_BUDGET passes L283, +1 fails with catalog message.
+        let now = tokio::time::Instant::now();
+        let mock_eq = QueueFetcher::new(vec![Err(anyhow!("mock-transport"))]);
+        let mut fetch_eq = FetchState {
+            fetcher: &mock_eq,
+            deadline: now + StdDuration::from_secs(5),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: BODY_BUDGET,
+        };
+        let mut out_eq = empty_output();
+        let err_eq = collect_inner(
+            &mut fetch_eq,
+            &mut out_eq,
+            &nyc_stations,
+            &catalog,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_eq.to_string().contains("mock-transport"), "{err_eq}");
+
+        let mock_over = QueueFetcher::new(vec![]);
+        let mut fetch_over = FetchState {
+            fetcher: &mock_over,
+            deadline: now + StdDuration::from_secs(5),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: BODY_BUDGET + 1,
+        };
+        let mut out_over = empty_output();
+        let err_over = collect_inner(
+            &mut fetch_over,
+            &mut out_over,
+            &nyc_stations,
+            &catalog,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_over.to_string().contains("station catalog exceeds"),
+            "{err_over}"
+        );
+
+        // Mapping filter requires BOTH unique alias (len == 1) AND presence in configured stations.
+        let two_stations = CityWeather {
+            city_data: [
+                ("KNYC".into(), station("KNYC", "DUP")),
+                ("KLAX".into(), station("KLAX", "DUP")),
+            ]
+            .into(),
+        };
+        let ambig_catalog = StationCatalogEvidence {
+            raw_xml: "<response><data_source name=\"station\"/><errors/><warnings/><data num_results=\"3\"><Station><station_id>KNYC</station_id><iata_id>DUP</iata_id><country>US</country></Station><Station><station_id>KLAX</station_id><iata_id>DUP</iata_id><country>US</country></Station><Station><station_id>KOTH</station_id><iata_id>OTH</iata_id><country>US</country></Station></data></response>".into(),
+            received_at: datetime!(2026-09-27 07:00:00 UTC),
+        };
+        let mock_map = QueueFetcher::new(vec![Ok((
+            200,
+            "{\"locations\":{\"DUP\":null,\"OTH\":null}}".into(),
+        ))]);
+        let mut fetch_map = FetchState {
+            fetcher: &mock_map,
+            deadline: now + StdDuration::from_secs(5),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 5,
+            bytes: 0,
+        };
+        let mut out_map = empty_output();
+        collect_inner(
+            &mut fetch_map,
+            &mut out_map,
+            &two_stations,
+            &ambig_catalog,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+        )
+        .await
+        .unwrap();
+        assert!(out_map.supported_stations.is_empty());
+        assert_eq!(out_map.issues[0].kind, "unmapped");
+
+        // Index window padding (-1s / +1s) and exact midpoint split when index hits LIMIT.
+        let capped: Vec<_> = (0..LIMIT)
+            .map(|_| {
+                serde_json::json!({
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "productCode": "RR7",
+                    "issuanceTime": "2026-09-27T06:00:00Z"
+                })
+            })
+            .collect();
+        let capped_body = serde_json::json!({ "@graph": capped }).to_string();
+        let mock_split = QueueFetcher::new(vec![
+            Ok((200, "{\"locations\":{\"NYC\":null}}".into())),
+            Ok((200, capped_body)),
+            Ok((200, "{\"@graph\":[]}".into())),
+            Ok((200, "{\"@graph\":[]}".into())),
+        ]);
+        let mut fetch_split = FetchState {
+            fetcher: &mock_split,
+            deadline: now + StdDuration::from_secs(5),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 10,
+            bytes: 0,
+        };
+        let mut out_split = empty_output();
+        collect_inner(
+            &mut fetch_split,
+            &mut out_split,
+            &nyc_stations,
+            &catalog,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+        )
+        .await
+        .unwrap();
+        let urls = mock_split.urls.lock().unwrap().clone();
+        assert_eq!(urls.len(), 4);
+        let bounds = |raw: &str| {
+            let parsed = reqwest::Url::parse(raw).unwrap();
+            let mut s = String::new();
+            let mut e = String::new();
+            for (k, v) in parsed.query_pairs() {
+                if k == "start" {
+                    s = v.into_owned();
+                } else if k == "end" {
+                    e = v.into_owned();
+                }
+            }
+            (s, e)
+        };
+        assert_eq!(
+            bounds(&urls[1]),
+            (
+                "2026-09-27T03:59:59Z".to_string(),
+                "2026-09-27T07:00:01Z".to_string()
+            )
+        );
+        assert_eq!(
+            bounds(&urls[2]),
+            (
+                "2026-09-27T03:59:59Z".to_string(),
+                "2026-09-27T05:30:00Z".to_string()
+            )
+        );
+        assert_eq!(
+            bounds(&urls[3]),
+            (
+                "2026-09-27T05:30:00Z".to_string(),
+                "2026-09-27T07:00:01Z".to_string()
+            )
+        );
+
+        // Transport error continues to next product; budget error breaks with remaining = total - index.
+        let three_index = serde_json::json!({
+            "@graph": [
+                {"id": "00000000-0000-0000-0000-000000000001", "productCode": "RR7", "issuanceTime": "2026-09-27T06:00:00Z"},
+                {"id": "00000000-0000-0000-0000-000000000002", "productCode": "RR7", "issuanceTime": "2026-09-27T05:00:00Z"},
+                {"id": "00000000-0000-0000-0000-000000000003", "productCode": "RR7", "issuanceTime": "2026-09-27T04:00:00Z"}
+            ]
+        })
+        .to_string();
+        let mock_rem = QueueFetcher::new(vec![
+            Ok((200, "{\"locations\":{\"NYC\":null}}".into())),
+            Ok((200, three_index)),
+            Ok((500, "err".into())),
+        ]);
+        let mut fetch_rem = FetchState {
+            fetcher: &mock_rem,
+            deadline: now + StdDuration::from_secs(5),
+            next_request: now,
+            spacing: StdDuration::ZERO,
+            requests: 0,
+            max_requests: 3,
+            bytes: 0,
+        };
+        let mut out_rem = empty_output();
+        collect_inner(
+            &mut fetch_rem,
+            &mut out_rem,
+            &nyc_stations,
+            &catalog,
+            datetime!(2026-09-27 04:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+            datetime!(2026-09-27 07:00:00 UTC),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_rem.issues.len(), 2);
+        assert_eq!(out_rem.issues[0].kind, "transport");
+        assert_eq!(out_rem.issues[1].kind, "budget");
+        assert!(
+            out_rem.issues[1]
+                .reason
+                .contains("stopped with 2 remaining RR7 products"),
+            "{}",
+            out_rem.issues[1].reason
+        );
+    }
+}

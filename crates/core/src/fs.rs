@@ -147,6 +147,61 @@ mod tests {
     #[test]
     fn test_is_directory() {
         assert!(is_directory("."));
+        assert!(!is_directory("/nonexistent/path/12345"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "noaa-oracle-core-isdir-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("regular.txt");
+        fs::write(&file, b"x").unwrap();
+        assert!(!is_directory(file.to_str().unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_temp_path_preserves_parent_or_uses_dot() {
+        let nested = sibling_temp_path(Path::new("/tmp/sub/target.bin"));
+        assert_eq!(nested.parent(), Some(Path::new("/tmp/sub")));
+
+        let bare = sibling_temp_path(Path::new("target.bin"));
+        assert_eq!(bare.parent(), Some(Path::new(".")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_dir_validates_parent_and_handles_bare_name() {
+        assert!(sync_parent_dir(Path::new("bare-filename.txt")).is_ok());
+        assert!(sync_parent_dir(Path::new("/nonexistent/dir/12345/file.txt")).is_err());
+    }
+
+    #[test]
+    fn create_dir_all_and_ensure_dir_exists_cover_new_existing_and_file_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "noaa-oracle-core-dirs-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let created = dir.join("a").join("b");
+        create_dir_all(created.to_str().unwrap()).unwrap();
+        assert!(created.is_dir());
+        create_dir_all(created.to_str().unwrap()).unwrap();
+
+        let ensured = dir.join("c").join("d");
+        assert!(ensure_dir_exists(ensured.to_str().unwrap()));
+        assert!(ensured.is_dir());
+        assert!(ensure_dir_exists(ensured.to_str().unwrap()));
+
+        let regular = dir.join("file.txt");
+        fs::write(&regular, b"content").unwrap();
+        assert!(!ensure_dir_exists(regular.to_str().unwrap()));
+        assert!(create_dir_all(regular.join("child").to_str().unwrap()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

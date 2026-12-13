@@ -162,4 +162,27 @@ mod tests {
         assert!(windows(now, 0).is_err());
         assert!(windows(now, 97).is_err());
     }
+
+    #[tokio::test]
+    async fn run_rejects_out_of_range_hours_before_network() {
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let configuration = crate::Cli::default().configuration().unwrap();
+        let limiter = Arc::new(tokio::sync::Mutex::new(crate::RateLimiter::new(
+            1,
+            StdDuration::from_secs(1),
+        )));
+        let fetcher = Arc::new(XmlFetcher::new(logger.clone(), "test", limiter).unwrap());
+        let publisher = Publisher::new(
+            configuration.base_url.clone(),
+            nostr::key::Keys::generate(),
+            None,
+            logger.clone(),
+        )
+        .unwrap();
+        assert!(
+            run(&configuration, 0, fetcher, &publisher, &logger)
+                .await
+                .is_err()
+        );
+    }
 }

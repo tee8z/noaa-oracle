@@ -560,4 +560,64 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn estimated_bytes_observation_status_and_exact_checked_boundaries() {
+        let now = time::macros::datetime!(2026-09-28 12:00:00 UTC);
+        assert!(matches!(
+            observation_status(now, now),
+            ObservationPlanningStatus::NotAssessed
+        ));
+        assert!(matches!(
+            observation_status(now + Duration::SECOND, now),
+            ObservationPlanningStatus::Pending
+        ));
+
+        let req = WindowCompatibilityRequest {
+            start: now,
+            end: now + MAX_WINDOW,
+            station_ids: "KORD".into(),
+            metrics: Some(METRICS.join(",")),
+        };
+        let (stations, metrics) = req.checked().unwrap();
+        assert_eq!(stations, vec!["KORD"]);
+        assert_eq!(metrics.len(), METRICS.len());
+
+        let key = PlanKey {
+            start: now,
+            end: now + Duration::hours(6),
+            stations: vec!["KORD".to_owned(), "KDEN".to_owned()],
+            metrics: vec![
+                "temp_high".to_owned(),
+                "temp_low".to_owned(),
+                "wind_speed".to_owned(),
+            ],
+        };
+        let plan = Arc::new(WindowCompatibility {
+            source: "noaa_weather".into(),
+            requested_window: RequestedWindow {
+                start: now,
+                end: now + Duration::hours(6),
+                station_ids: key.stations.clone(),
+                metrics: key.metrics.clone(),
+            },
+            evaluated_at: now,
+            forecasts: Vec::with_capacity(3),
+            observations: ObservationPlanningStatus::Pending,
+            stations: Vec::with_capacity(4),
+            settlement_ready: false,
+            precipitation_capability_warning: None,
+            notice: String::with_capacity(37),
+        });
+        let strings = |values: &[String]| {
+            std::mem::size_of_val(values) + values.iter().map(String::capacity).sum::<usize>()
+        };
+        let expected = std::mem::size_of::<PlanKey>()
+            + std::mem::size_of::<WindowCompatibility>()
+            + 2 * (strings(&key.stations) + strings(&key.metrics))
+            + plan.forecasts.capacity() * (std::mem::size_of::<MetricCompatibility>() + 256)
+            + plan.stations.capacity() * (std::mem::size_of::<StationCapability>() + 16)
+            + plan.notice.capacity();
+        assert_eq!(key.estimated_bytes(&plan), expected);
+    }
 }

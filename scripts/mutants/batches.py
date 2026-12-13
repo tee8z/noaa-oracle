@@ -147,12 +147,16 @@ class Batches:
         self.store = work.scratch / "nextest"
         # Tests never read debug info, and generating and linking it is most of an incremental
         # orchestrator build. Debug assertions and overflow checks stay on.
-        self.environment = cargo_environment(
-            options.jobs,
-            CARGO_PROFILE_DEV_DEBUG=0,
-            CARGO_PROFILE_TEST_DEBUG=0,
-            CARGO_INCREMENTAL=int(options.incremental == "on"),
-        )
+        # Incremental scratch builds never hit sccache source hashes and sccache refuses
+        # CARGO_INCREMENTAL=1, so clear RUSTC_WRAPPER when incremental mode is enabled.
+        extra = {
+            "CARGO_PROFILE_DEV_DEBUG": 0,
+            "CARGO_PROFILE_TEST_DEBUG": 0,
+            "CARGO_INCREMENTAL": int(options.incremental == "on"),
+        }
+        if options.incremental == "on":
+            extra["RUSTC_WRAPPER"] = ""
+        self.environment = cargo_environment(options.jobs, **extra)
 
     def run(self):
         shard, shards = self.options.shard

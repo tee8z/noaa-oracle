@@ -611,4 +611,105 @@ mod tests {
         assert_eq!(publisher.publish_pending(directory.path()).await, 0);
         server.await.unwrap();
     }
+
+    #[test]
+    fn constants_parquet_magic_and_exact_cutoff_boundaries() {
+        assert_eq!(MAX_UPLOAD_BYTES, 134_217_728);
+        assert!(!is_complete_parquet(b"PAR1"));
+        assert!(is_complete_parquet(b"PAR1PAR1"));
+        assert!(is_complete_parquet(b"PAR1xPAR1"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let day = directory.path().join("2030-01-01");
+        std::fs::create_dir_all(&day).unwrap();
+        let cutoff = OffsetDateTime::parse("2030-01-01T05:00:00Z", &Rfc3339).unwrap();
+        let boundary_partial = day.join("forecasts_2030-01-01T05:00:00Z.parquet.partial");
+        let boundary_audit = day.join("observations_2030-01-01T05:00:00Z.parquet.quality.json");
+        std::fs::write(&boundary_partial, b"PAR1").unwrap();
+        std::fs::write(&boundary_audit, b"{}").unwrap();
+
+        prune_unpublishable(directory.path(), cutoff);
+        prune_orphan_quality_audits(directory.path(), cutoff);
+        assert!(boundary_partial.exists(), "equal to cutoff must stay");
+        assert!(boundary_audit.exists(), "equal to cutoff must stay");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_checks_exact_max_upload_bytes_boundary_before_reading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let day = directory.path().join("2030-01-01");
+        std::fs::create_dir_all(&day).unwrap();
+
+        let at_limit = day.join("forecasts_2030-01-01T00:00:00Z.parquet");
+        let f1 = std::fs::File::create(&at_limit).unwrap();
+        f1.set_len(MAX_UPLOAD_BYTES).unwrap();
+        drop(f1);
+        std::fs::set_permissions(&at_limit, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let over_limit = day.join("forecasts_2030-01-01T01:00:00Z.parquet");
+        let f2 = std::fs::File::create(&over_limit).unwrap();
+        f2.set_len(MAX_UPLOAD_BYTES + 1).unwrap();
+        drop(f2);
+        std::fs::set_permissions(&over_limit, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let publisher = publisher(Keys::generate());
+        let at_artifact = Artifact::from_path(&at_limit).unwrap();
+        let over_artifact = Artifact::from_path(&over_limit).unwrap();
+
+        let at_res = publisher.upload(&at_artifact).await;
+        std::fs::set_permissions(&at_limit, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(at_res, Err(PublishError::Read { .. })));
+
+        let over_res = publisher.upload(&over_artifact).await;
+        let over_invalid = over_artifact.marker(INVALID);
+        if over_invalid.exists() {
+            let _ = std::fs::set_permissions(&over_invalid, std::fs::Permissions::from_mode(0o600));
+        }
+        assert!(matches!(over_res, Err(PublishError::TooLarge { .. })));
+    }
+
+    #[tokio::test]
+    async fn server_error_returns_unavailable_for_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                )
+                .await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let day = directory.path().join("2030-01-01");
+        std::fs::create_dir_all(&day).unwrap();
+        let file = day.join("forecasts_2030-01-01T00:00:00Z.parquet");
+        std::fs::write(&file, b"PAR1bodyPAR1").unwrap();
+        let artifact = Artifact::from_path(&file).unwrap();
+
+        let publisher = Publisher::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            Keys::generate(),
+            None,
+            logger(),
+        )
+        .unwrap();
+        assert!(matches!(
+            publisher.upload(&artifact).await,
+            Err(PublishError::Unavailable {
+                status: StatusCode::SERVICE_UNAVAILABLE
+            })
+        ));
+        assert!(file.exists(), "5xx must not be set aside as invalid");
+        server.await.unwrap();
+    }
 }

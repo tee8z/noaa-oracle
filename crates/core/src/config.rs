@@ -157,6 +157,18 @@ pub fn load_config<T: DeserializeOwned + Default>(source: &ConfigSource) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, Default, PartialEq, Deserialize)]
+    struct SampleConfig {
+        host: String,
+        port: u16,
+    }
 
     #[test]
     fn test_config_source_display() {
@@ -165,5 +177,63 @@ mod tests {
 
         let source = ConfigSource::Defaults;
         assert_eq!(format!("{}", source), "(defaults)");
+    }
+
+    #[test]
+    fn test_config_source_path() {
+        let explicit = PathBuf::from("/etc/explicit.toml");
+        let current = PathBuf::from("local.toml");
+        let xdg = PathBuf::from("/home/user/.config/noaa-oracle/oracle.toml");
+        let system = PathBuf::from("/etc/noaa-oracle/oracle.toml");
+
+        assert_eq!(
+            ConfigSource::Explicit(explicit.clone()).path(),
+            Some(&explicit)
+        );
+        assert_eq!(
+            ConfigSource::CurrentDir(current.clone()).path(),
+            Some(&current)
+        );
+        assert_eq!(ConfigSource::XdgConfig(xdg.clone()).path(), Some(&xdg));
+        assert_eq!(ConfigSource::System(system.clone()).path(), Some(&system));
+        assert_eq!(ConfigSource::Defaults.path(), None);
+    }
+
+    #[test]
+    fn test_xdg_paths_include_app_name() {
+        let config = get_xdg_config_path("oracle.toml");
+        assert!(config.ends_with(Path::new(APP_NAME).join("oracle.toml")));
+
+        let data = get_xdg_data_dir();
+        assert!(data.ends_with(APP_NAME));
+
+        let cache = get_xdg_cache_dir();
+        assert!(cache.ends_with(APP_NAME));
+    }
+
+    #[test]
+    fn test_load_config_reads_toml_and_defaults() {
+        let defaults: SampleConfig = load_config(&ConfigSource::Defaults).unwrap();
+        assert_eq!(defaults, SampleConfig::default());
+
+        let path = std::env::temp_dir().join(format!(
+            "noaa-oracle-core-config-{}-{}.toml",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, "host = \"oracle.local\"\nport = 8443\n").unwrap();
+
+        let loaded: SampleConfig = load_config(&ConfigSource::Explicit(path.clone())).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            loaded,
+            SampleConfig {
+                host: "oracle.local".to_string(),
+                port: 8443,
+            }
+        );
+
+        let missing = ConfigSource::Explicit(PathBuf::from("/nonexistent/noaa-oracle-config.toml"));
+        assert!(load_config::<SampleConfig>(&missing).is_err());
     }
 }

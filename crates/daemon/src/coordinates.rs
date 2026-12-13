@@ -283,6 +283,71 @@ mod tests {
         assert_eq!(kept.city_data.len(), 1);
         assert!(kept.city_data.contains_key("K00U"));
     }
+
+    #[test]
+    fn rejects_single_out_of_range_coordinate_and_formats_coordinate_lists() {
+        let make_station = |lat: &str, lon: &str| Station {
+            station_id: "KTEST".into(),
+            latitude: Some(lat.into()),
+            longitude: Some(lon.into()),
+            elevation_m: None,
+            site: Some("Test".into()),
+            country: Some("US".into()),
+            wmo_id: None,
+            state: Some("CO".into()),
+            faa_id: None,
+            site_type: None,
+            icao_id: None,
+            iata_id: None,
+        };
+
+        assert!(
+            make_station("91.0", "-105.0")
+                .try_into_weather_station()
+                .is_none()
+        );
+        assert!(
+            make_station("40.0", "-181.0")
+                .try_into_weather_station()
+                .is_none()
+        );
+        let valid = make_station("40.126", "-105.234")
+            .try_into_weather_station()
+            .unwrap();
+        assert_eq!(valid.get_latitude().as_deref(), Some("40.13"));
+        assert_eq!(valid.get_longitude().as_deref(), Some("-105.23"));
+
+        let mut bad_lon = valid.clone();
+        bad_lon.longitude = "not-a-number".into();
+        assert_eq!(bad_lon.get_longitude(), None);
+
+        let single = CityWeather {
+            city_data: [("KDEN".to_owned(), valid.clone())].into_iter().collect(),
+        };
+        assert_eq!(single.get_coordinates(), vec!["40.13,-105.23".to_string()]);
+        assert_eq!(single.get_coordinates_url(), "40.13,-105.23");
+
+        let mut second = valid;
+        second.station_id = "KORD".into();
+        second.latitude = "41.97".into();
+        second.longitude = "-87.90".into();
+        let multi = CityWeather {
+            city_data: [
+                ("KDEN".to_owned(), single.city_data["KDEN"].clone()),
+                ("KORD".to_owned(), second),
+                ("KBAD".to_owned(), bad_lon),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut coords = multi.get_coordinates();
+        coords.sort();
+        assert_eq!(coords, vec!["40.13,-105.23", "41.97,-87.90"]);
+        let url = multi.get_coordinates_url();
+        let mut url_parts: Vec<_> = url.split("%20").collect();
+        url_parts.sort();
+        assert_eq!(url_parts, vec!["40.13,-105.23", "41.97,-87.90"]);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
