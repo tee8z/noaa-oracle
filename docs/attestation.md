@@ -205,6 +205,22 @@ An outage-decided pair of a `showdown` event settles only once its partial
 extreme already lies past `lower − 4 × half` (lows) or `upper + 4 × half`
 (highs and wind), where the `+5.0` bonus is already locked at the cap.
 
+**Streak** (`"scoring_rules": "streak"`): multi-round weekly Streak / Survivor
+competition configured by `streak` (`total_rounds`, `round_interval_secs`,
+`observation_window_secs`, `strikes_allowed`, `pick_mode`). Entries are
+registered upfront with empty `picks` so the DLC funds at season kickoff, and
+surviving entrants submit one pick per round via
+`POST /oracle/events/{id}/rounds/{round}/picks` before that round's observation
+window starts (queried via `GET /oracle/events/{id}/rounds`). Each round freezes
+calibrated lines when it opens. Under `"pick_mode": "avoid_tail"`, players pick
+`not_under` (`miss >= lower`) or `not_over` (`miss <= upper`), earning a
+`0..=50`-tenth cumulative margin tiebreaker on each win. Missing a pick
+eliminates the entry; losses either eliminate after `strikes_allowed` strikes
+(`1` = sudden-death Survivor, `2` = 1-mulligan) or reset `current_streak` to `0`
+(`0` = ESPN Streak Reset). Station outages past the 12-hour round grace resolve
+as a `push` (survive, no strike). Survivor seasons attest early as soon as
+`<= 1` entrant remains alive.
+
 The oracle fits lines itself and refits them as windows end:
 
 - History: for every station the source tracks, the baseline and observation
@@ -340,6 +356,13 @@ fields:
 | each line: `target`, `metric` | strings |
 | each line: `lower`, `upper` | 8-byte big-endian IEEE 754 doubles, the exact values the event scores against |
 | each line: `window_hours` | 4-byte big-endian |
+| `streak`: `source` | string |
+| `streak`: `start_observation_date`, `end_observation_date` | 8-byte big-endian signed integers each |
+| `streak`: `targets`, `scoring_fields` | 2-byte big-endian count, then each string |
+| `streak`: `total_rounds` | 4-byte big-endian |
+| `streak`: `round_interval_secs`, `observation_window_secs` | 8-byte big-endian unsigned integers each |
+| `streak`: `strikes_allowed` | 4-byte big-endian |
+| `streak`: `pick_mode` | string (`avoid_tail`) |
 
 A string is its UTF-8 length as a 2-byte big-endian integer, then its bytes.
 A new kind adds its own fields after its name; an existing kind's encoding

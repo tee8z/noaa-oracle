@@ -59,6 +59,8 @@ fn create_event_data(entries: usize) -> NewEvent {
         unlisted: false,
         scoring_rules: crate::scoring::ScoringRules::Fixed,
         lines: vec![],
+        streak: None,
+        rounds: vec![],
     }
 }
 

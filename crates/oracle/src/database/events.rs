@@ -19,10 +19,14 @@ use super::{AwaitingAttestation, EntryScore};
 use crate::{
     events::{
         EXPIRY_AFTER_SIGNING, Entry, EventCounts, EventListQuery, EventRecord, EventStatus,
-        NewEvent, SettlementBlock, ValueOptions,
+        NewEvent, SettlementBlock, StreakRoundPick, StreakRoundRecord, SubmitStreakPick,
+        ValueOptions,
     },
     lines::{Line, LineLevel},
-    scoring::{Pick, ScoringRules},
+    scoring::{
+        Pick, ScoringRules, StreakConfig, StreakEliminationReason, StreakPickMode,
+        StreakPickOutcome, StreakPrediction, StreakStanding,
+    },
     signing::EventNonce,
     sources::Reading,
 };
@@ -35,7 +39,9 @@ const EVENT_SELECT: &str = "SELECT e.id, e.source, e.signing_date, e.start_obser
         e.end_observation_date, e.locations, e.metrics, e.total_allowed_entries,
         e.number_of_places_win, e.number_of_values_per_entry, e.nonce_salt,
         e.nonce_point, e.coordinator_pubkey, e.attestation, e.unlisted, e.scoring_rules,
-        e.settled_without_entries_at, COUNT(ee.id) AS total_entries
+        e.settled_without_entries_at, e.streak_total_rounds, e.streak_round_interval_secs,
+        e.streak_observation_window_secs, e.streak_strikes_allowed, e.streak_pick_mode,
+        COUNT(ee.id) AS total_entries
      FROM events e
      LEFT JOIN events_entries ee ON ee.event_id = e.id";
 
@@ -61,6 +67,11 @@ pub(super) struct EventInsert {
     pub(super) coordinator_pubkey: String,
     pub(super) unlisted: bool,
     pub(super) scoring_rules: &'static str,
+    pub(super) streak_total_rounds: Option<i64>,
+    pub(super) streak_round_interval_secs: Option<i64>,
+    pub(super) streak_observation_window_secs: Option<i64>,
+    pub(super) streak_strikes_allowed: Option<i64>,
+    pub(super) streak_pick_mode: Option<&'static str>,
 }
 
 impl EventInsert {
@@ -74,6 +85,28 @@ impl EventInsert {
             .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
         let metrics = serde_json::to_string(&event.metrics)
             .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        let (
+            streak_total_rounds,
+            streak_round_interval_secs,
+            streak_observation_window_secs,
+            streak_strikes_allowed,
+            streak_pick_mode,
+        ) = match event.streak {
+            Some(s) => (
+                Some(i64::from(s.total_rounds)),
+                Some(
+                    i64::try_from(s.round_interval_secs)
+                        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+                ),
+                Some(
+                    i64::try_from(s.observation_window_secs)
+                        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+                ),
+                Some(i64::from(s.strikes_allowed)),
+                Some(s.pick_mode.as_str()),
+            ),
+            None => (None, None, None, None, None),
+        };
         Ok(Self {
             id: event.id.to_string(),
             source: event.source.clone(),
@@ -91,6 +124,11 @@ impl EventInsert {
             coordinator_pubkey: event.coordinator_pubkey.clone(),
             unlisted: event.unlisted,
             scoring_rules: event.scoring_rules.as_str(),
+            streak_total_rounds,
+            streak_round_interval_secs,
+            streak_observation_window_secs,
+            streak_strikes_allowed,
+            streak_pick_mode,
         })
     }
 }
@@ -121,6 +159,24 @@ pub enum SubmitEntriesOutcome {
     EventNotFound,
     WrongCoordinator,
     Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitStreakPickOutcome {
+    Saved(StreakRoundPick),
+    EventNotFound,
+    WrongCoordinator,
+    NotStreakEvent,
+    EventFinalized,
+    EntriesNotSubmitted,
+    InvalidRound,
+    RoundNotOpen,
+    RoundLocked,
+    RoundSettled,
+    EntryNotFound,
+    EntryEliminated,
+    UnknownLocation,
+    UnscoredField,
 }
 
 impl EventStore {
@@ -207,6 +263,7 @@ impl EventStore {
         conn: &mut SqliteConnection,
         row: &EventInsert,
         lines: &[Line],
+        rounds: &[StreakRoundRecord],
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO events (
@@ -214,8 +271,10 @@ impl EventStore {
                 number_of_values_per_entry, signing_date,
                 start_observation_date, end_observation_date,
                 nonce_salt, nonce_point, event_announcement,
-                locations, metrics, coordinator_pubkey, unlisted, scoring_rules
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                locations, metrics, coordinator_pubkey, unlisted, scoring_rules,
+                streak_total_rounds, streak_round_interval_secs,
+                streak_observation_window_secs, streak_strikes_allowed, streak_pick_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.source)
@@ -233,6 +292,11 @@ impl EventStore {
         .bind(&row.coordinator_pubkey)
         .bind(row.unlisted)
         .bind(row.scoring_rules)
+        .bind(row.streak_total_rounds)
+        .bind(row.streak_round_interval_secs)
+        .bind(row.streak_observation_window_secs)
+        .bind(row.streak_strikes_allowed)
+        .bind(row.streak_pick_mode)
         .execute(&mut *conn)
         .await?;
         for line in lines {
@@ -243,6 +307,71 @@ impl EventStore {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&row.id)
+            .bind(&line.target)
+            .bind(&line.metric)
+            .bind(line.lower)
+            .bind(line.upper)
+            .bind(line.level.as_str())
+            .bind(line.window_hours)
+            .bind(line.windows)
+            .bind(line.over)
+            .bind(line.par)
+            .bind(line.under)
+            .bind(line.first_window.unix_timestamp())
+            .bind(line.last_window.unix_timestamp())
+            .bind(line.fitted_at.unix_timestamp())
+            .execute(&mut *conn)
+            .await?;
+        }
+        for round in rounds {
+            sqlx::query(
+                "INSERT INTO event_rounds (
+                    event_id, round_number, open_at, start_observation_date, end_observation_date
+                ) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&row.id)
+            .bind(i64::from(round.round_number))
+            .bind(round.open_at.unix_timestamp())
+            .bind(round.start_observation_date.unix_timestamp())
+            .bind(round.end_observation_date.unix_timestamp())
+            .execute(&mut *conn)
+            .await?;
+        }
+        if !rounds.is_empty() && !lines.is_empty() {
+            // Freeze Round 1's lines immediately on event creation.
+            self.store_round_lines_inner(conn, &row.id, 1, lines)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn store_round_lines(
+        &self,
+        conn: &mut SqliteConnection,
+        event_id: Uuid,
+        round_number: u32,
+        lines: &[Line],
+    ) -> Result<(), sqlx::Error> {
+        self.store_round_lines_inner(conn, &event_id.to_string(), round_number, lines)
+            .await
+    }
+
+    async fn store_round_lines_inner(
+        &self,
+        conn: &mut SqliteConnection,
+        event_id: &str,
+        round_number: u32,
+        lines: &[Line],
+    ) -> Result<(), sqlx::Error> {
+        for line in lines {
+            sqlx::query(
+                "INSERT OR IGNORE INTO round_lines (
+                    event_id, round_number, target, metric, lower, upper, level, window_hours,
+                    windows, over, par, under, first_window, last_window, fitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(event_id)
+            .bind(i64::from(round_number))
             .bind(&line.target)
             .bind(&line.metric)
             .bind(line.lower)
@@ -348,12 +477,25 @@ impl EventStore {
         if existing > 0 {
             return Ok(false);
         }
+        let is_streak =
+            sqlx::query_scalar::<_, String>("SELECT scoring_rules FROM events WHERE id = ?")
+                .bind(event_id.to_string())
+                .fetch_optional(&mut *conn)
+                .await?
+                .is_some_and(|rules| rules == ScoringRules::Streak.as_str());
         for entry in entries {
             sqlx::query("INSERT INTO events_entries (id, event_id) VALUES (?, ?)")
                 .bind(entry.id.to_string())
                 .bind(event_id.to_string())
                 .execute(&mut *conn)
                 .await?;
+            if is_streak {
+                sqlx::query("INSERT INTO streak_standings (event_id, entry_id) VALUES (?, ?)")
+                    .bind(event_id.to_string())
+                    .bind(entry.id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+            }
             for (position, pick) in entry.picks.iter().enumerate() {
                 sqlx::query(
                     "INSERT INTO entry_picks (entry_id, position, target, metric, prediction, captain)
@@ -962,6 +1104,415 @@ impl EventStore {
         }
         Ok(readings)
     }
+
+    pub(super) async fn submit_streak_pick(
+        &self,
+        conn: &mut SqliteConnection,
+        event_id: Uuid,
+        round_number: u32,
+        coordinator_pubkey: &str,
+        pick: &SubmitStreakPick,
+        now: OffsetDateTime,
+    ) -> Result<SubmitStreakPickOutcome, sqlx::Error> {
+        let event_row = sqlx::query(
+            "SELECT coordinator_pubkey, scoring_rules, locations, metrics, attestation,
+                    settled_without_entries_at
+             FROM events WHERE id = ?",
+        )
+        .bind(event_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(event_row) = event_row else {
+            return Ok(SubmitStreakPickOutcome::EventNotFound);
+        };
+        let owner: String = event_row.try_get("coordinator_pubkey")?;
+        if owner != coordinator_pubkey {
+            return Ok(SubmitStreakPickOutcome::WrongCoordinator);
+        }
+        let scoring_rules: String = event_row.try_get("scoring_rules")?;
+        if scoring_rules != ScoringRules::Streak.as_str() {
+            return Ok(SubmitStreakPickOutcome::NotStreakEvent);
+        }
+        let attestation: Option<Vec<u8>> = event_row.try_get("attestation")?;
+        let settled_without: Option<i64> = event_row.try_get("settled_without_entries_at")?;
+        if attestation.is_some() || settled_without.is_some() {
+            return Ok(SubmitStreakPickOutcome::EventFinalized);
+        }
+        let locations: Vec<String> = json_column(&event_row, "locations")?;
+        if !locations.contains(&pick.target) {
+            return Ok(SubmitStreakPickOutcome::UnknownLocation);
+        }
+        let metrics: Vec<String> = json_column(&event_row, "metrics")?;
+        if !metrics.contains(&pick.metric) {
+            return Ok(SubmitStreakPickOutcome::UnscoredField);
+        }
+        let entry_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM events_entries WHERE event_id = ?")
+                .bind(event_id.to_string())
+                .fetch_one(&mut *conn)
+                .await?;
+        if entry_count == 0 {
+            return Ok(SubmitStreakPickOutcome::EntriesNotSubmitted);
+        }
+        let round_row = sqlx::query(
+            "SELECT open_at, start_observation_date, settled_at
+             FROM event_rounds WHERE event_id = ? AND round_number = ?",
+        )
+        .bind(event_id.to_string())
+        .bind(i64::from(round_number))
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(round_row) = round_row else {
+            return Ok(SubmitStreakPickOutcome::InvalidRound);
+        };
+        let open_at: i64 = round_row.try_get("open_at")?;
+        let start_obs: i64 = round_row.try_get("start_observation_date")?;
+        let settled_at: Option<i64> = round_row.try_get("settled_at")?;
+        if settled_at.is_some() {
+            return Ok(SubmitStreakPickOutcome::RoundSettled);
+        }
+        let now_ts = now.unix_timestamp();
+        if now_ts < open_at {
+            return Ok(SubmitStreakPickOutcome::RoundNotOpen);
+        }
+        if now_ts >= start_obs {
+            return Ok(SubmitStreakPickOutcome::RoundLocked);
+        }
+        // Prior round must be settled before accepting picks for round > 1 so elimination
+        // status is authoritative.
+        if round_number > 1 {
+            let prev_settled: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT settled_at FROM event_rounds WHERE event_id = ? AND round_number = ?",
+            )
+            .bind(event_id.to_string())
+            .bind(i64::from(round_number - 1))
+            .fetch_optional(&mut *conn)
+            .await?;
+            if !matches!(prev_settled, Some(Some(_))) {
+                return Ok(SubmitStreakPickOutcome::RoundNotOpen);
+            }
+        }
+        let alive: Option<i64> = sqlx::query_scalar(
+            "SELECT alive FROM streak_standings WHERE event_id = ? AND entry_id = ?",
+        )
+        .bind(event_id.to_string())
+        .bind(pick.entry_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match alive {
+            None => return Ok(SubmitStreakPickOutcome::EntryNotFound),
+            Some(0) => return Ok(SubmitStreakPickOutcome::EntryEliminated),
+            Some(_) => {}
+        }
+        sqlx::query(
+            "INSERT INTO round_picks (
+                event_id, round_number, entry_id, target, metric, prediction,
+                submitted_at, outcome, margin_tenths
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0)
+             ON CONFLICT (event_id, round_number, entry_id) DO UPDATE SET
+                target = excluded.target,
+                metric = excluded.metric,
+                prediction = excluded.prediction,
+                submitted_at = excluded.submitted_at,
+                outcome = 'pending',
+                margin_tenths = 0",
+        )
+        .bind(event_id.to_string())
+        .bind(i64::from(round_number))
+        .bind(pick.entry_id.to_string())
+        .bind(&pick.target)
+        .bind(&pick.metric)
+        .bind(pick.prediction.as_str())
+        .bind(now_ts)
+        .execute(&mut *conn)
+        .await?;
+        let submitted_at = timestamp(now_ts, "submitted_at")?;
+        Ok(SubmitStreakPickOutcome::Saved(StreakRoundPick {
+            round_number,
+            entry_id: pick.entry_id,
+            target: pick.target.clone(),
+            metric: pick.metric.clone(),
+            prediction: pick.prediction,
+            submitted_at,
+            outcome: StreakPickOutcome::Pending,
+            margin_tenths: 0,
+        }))
+    }
+
+    pub(super) async fn event_rounds(
+        &self,
+        pool: &SqlitePool,
+        event_id: Uuid,
+    ) -> Result<Vec<StreakRoundRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT event_id, round_number, open_at, start_observation_date,
+                    end_observation_date, settled_at
+             FROM event_rounds
+             WHERE event_id = ?
+             ORDER BY round_number ASC",
+        )
+        .bind(event_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let round_number: i64 = row.try_get("round_number")?;
+                let settled_at: Option<i64> = row.try_get("settled_at")?;
+                Ok(StreakRoundRecord {
+                    event_id: uuid_column(row, "event_id")?,
+                    round_number: u32::try_from(round_number)
+                        .map_err(|e| decode_error("round_number", e))?,
+                    open_at: timestamp(row.try_get("open_at")?, "open_at")?,
+                    start_observation_date: timestamp(
+                        row.try_get("start_observation_date")?,
+                        "start_observation_date",
+                    )?,
+                    end_observation_date: timestamp(
+                        row.try_get("end_observation_date")?,
+                        "end_observation_date",
+                    )?,
+                    settled_at: settled_at
+                        .map(|ts| timestamp(ts, "settled_at"))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn round_lines(
+        &self,
+        pool: &SqlitePool,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<Line>>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT round_number, target, metric, lower, upper, level, window_hours,
+                    windows, over, par, under, first_window, last_window, fitted_at
+             FROM round_lines
+             WHERE event_id = ?
+             ORDER BY round_number ASC, target ASC, metric ASC",
+        )
+        .bind(event_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let mut map: HashMap<u32, Vec<Line>> = HashMap::new();
+        for row in &rows {
+            let round_number: i64 = row.try_get("round_number")?;
+            let round_number =
+                u32::try_from(round_number).map_err(|e| decode_error("round_number", e))?;
+            map.entry(round_number)
+                .or_default()
+                .push(line_from_row(row)?);
+        }
+        Ok(map)
+    }
+
+    pub(super) async fn round_picks(
+        &self,
+        pool: &SqlitePool,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<StreakRoundPick>>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT round_number, entry_id, target, metric, prediction,
+                    submitted_at, outcome, margin_tenths
+             FROM round_picks
+             WHERE event_id = ?
+             ORDER BY round_number ASC, entry_id ASC",
+        )
+        .bind(event_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let mut map: HashMap<u32, Vec<StreakRoundPick>> = HashMap::new();
+        for row in &rows {
+            let round_number: i64 = row.try_get("round_number")?;
+            let round_number =
+                u32::try_from(round_number).map_err(|e| decode_error("round_number", e))?;
+            let prediction: String = row.try_get("prediction")?;
+            let outcome: String = row.try_get("outcome")?;
+            let margin_tenths: i64 = row.try_get("margin_tenths")?;
+            map.entry(round_number).or_default().push(StreakRoundPick {
+                round_number,
+                entry_id: uuid_column(row, "entry_id")?,
+                target: row.try_get("target")?,
+                metric: row.try_get("metric")?,
+                prediction: StreakPrediction::from_storage(&prediction).ok_or_else(|| {
+                    decode_error("prediction", format!("unknown prediction {prediction:?}"))
+                })?,
+                submitted_at: timestamp(row.try_get("submitted_at")?, "submitted_at")?,
+                outcome: StreakPickOutcome::from_storage(&outcome).ok_or_else(|| {
+                    decode_error("outcome", format!("unknown outcome {outcome:?}"))
+                })?,
+                margin_tenths: u64::try_from(margin_tenths)
+                    .map_err(|e| decode_error("margin_tenths", e))?,
+            });
+        }
+        Ok(map)
+    }
+
+    pub(super) async fn round_readings(
+        &self,
+        pool: &SqlitePool,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<Reading>>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT round_number, target, metric, baseline, observed
+             FROM round_readings
+             WHERE event_id = ?
+             ORDER BY round_number ASC, target ASC, metric ASC",
+        )
+        .bind(event_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        let mut map: HashMap<u32, Vec<Reading>> = HashMap::new();
+        for row in &rows {
+            let round_number: i64 = row.try_get("round_number")?;
+            let round_number =
+                u32::try_from(round_number).map_err(|e| decode_error("round_number", e))?;
+            map.entry(round_number).or_default().push(Reading {
+                target: row.try_get("target")?,
+                metric: row.try_get("metric")?,
+                baseline: row.try_get("baseline")?,
+                observed: row.try_get("observed")?,
+            });
+        }
+        Ok(map)
+    }
+
+    pub(super) async fn streak_standings(
+        &self,
+        pool: &SqlitePool,
+        event_id: Uuid,
+    ) -> Result<Vec<StreakStanding>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT entry_id, alive, strikes, current_streak, current_margin,
+                    best_streak, best_margin, eliminated_round, elimination_reason
+             FROM streak_standings
+             WHERE event_id = ?
+             ORDER BY entry_id ASC",
+        )
+        .bind(event_id.to_string())
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let alive: i64 = row.try_get("alive")?;
+                let strikes: i64 = row.try_get("strikes")?;
+                let current_streak: i64 = row.try_get("current_streak")?;
+                let current_margin: i64 = row.try_get("current_margin")?;
+                let best_streak: i64 = row.try_get("best_streak")?;
+                let best_margin: i64 = row.try_get("best_margin")?;
+                let eliminated_round: Option<i64> = row.try_get("eliminated_round")?;
+                let reason: Option<String> = row.try_get("elimination_reason")?;
+                Ok(StreakStanding {
+                    entry_id: uuid_column(row, "entry_id")?,
+                    alive: alive != 0,
+                    strikes: u32::try_from(strikes).map_err(|e| decode_error("strikes", e))?,
+                    current_streak: u32::try_from(current_streak)
+                        .map_err(|e| decode_error("current_streak", e))?,
+                    current_margin: u64::try_from(current_margin)
+                        .map_err(|e| decode_error("current_margin", e))?,
+                    best_streak: u32::try_from(best_streak)
+                        .map_err(|e| decode_error("best_streak", e))?,
+                    best_margin: u64::try_from(best_margin)
+                        .map_err(|e| decode_error("best_margin", e))?,
+                    eliminated_round: eliminated_round
+                        .map(|r| u32::try_from(r).map_err(|e| decode_error("eliminated_round", e)))
+                        .transpose()?,
+                    elimination_reason: reason
+                        .map(|r| {
+                            StreakEliminationReason::from_storage(&r).ok_or_else(|| {
+                                decode_error("elimination_reason", format!("unknown reason {r:?}"))
+                            })
+                        })
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn settle_streak_round(
+        &self,
+        conn: &mut SqliteConnection,
+        event_id: Uuid,
+        round_number: u32,
+        settled_at: OffsetDateTime,
+        readings: &[Reading],
+        pick_results: &[(Uuid, StreakPickOutcome, u64)],
+        standings: &[StreakStanding],
+        scores: &[EntryScore],
+    ) -> Result<bool, sqlx::Error> {
+        let already_settled: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT settled_at FROM event_rounds WHERE event_id = ? AND round_number = ?",
+        )
+        .bind(event_id.to_string())
+        .bind(i64::from(round_number))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if !matches!(already_settled, Some(None)) {
+            return Ok(false);
+        }
+        for reading in readings {
+            sqlx::query(
+                "INSERT INTO round_readings (event_id, round_number, target, metric, baseline, observed)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (event_id, round_number, target, metric) DO UPDATE SET
+                    baseline = excluded.baseline,
+                    observed = excluded.observed",
+            )
+            .bind(event_id.to_string())
+            .bind(i64::from(round_number))
+            .bind(&reading.target)
+            .bind(&reading.metric)
+            .bind(reading.baseline)
+            .bind(reading.observed)
+            .execute(&mut *conn)
+            .await?;
+        }
+        for (entry_id, outcome, margin_tenths) in pick_results {
+            sqlx::query(
+                "UPDATE round_picks
+                 SET outcome = ?, margin_tenths = ?
+                 WHERE event_id = ? AND round_number = ? AND entry_id = ?",
+            )
+            .bind(outcome.as_str())
+            .bind(i64::try_from(*margin_tenths).unwrap_or(i64::MAX))
+            .bind(event_id.to_string())
+            .bind(i64::from(round_number))
+            .bind(entry_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
+        for s in standings {
+            sqlx::query(
+                "UPDATE streak_standings
+                 SET alive = ?, strikes = ?, current_streak = ?, current_margin = ?,
+                     best_streak = ?, best_margin = ?, eliminated_round = ?, elimination_reason = ?
+                 WHERE event_id = ? AND entry_id = ?",
+            )
+            .bind(i64::from(s.alive))
+            .bind(i64::from(s.strikes))
+            .bind(i64::from(s.current_streak))
+            .bind(i64::try_from(s.current_margin).unwrap_or(i64::MAX))
+            .bind(i64::from(s.best_streak))
+            .bind(i64::try_from(s.best_margin).unwrap_or(i64::MAX))
+            .bind(s.eliminated_round.map(i64::from))
+            .bind(s.elimination_reason.map(StreakEliminationReason::as_str))
+            .bind(event_id.to_string())
+            .bind(s.entry_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+        }
+        self.update_entry_scores(conn, scores).await?;
+        sqlx::query(
+            "UPDATE event_rounds SET settled_at = ? WHERE event_id = ? AND round_number = ?",
+        )
+        .bind(settled_at.unix_timestamp())
+        .bind(event_id.to_string())
+        .bind(i64::from(round_number))
+        .execute(&mut *conn)
+        .await?;
+        Ok(true)
+    }
 }
 
 /// The SQL form of [`EventRecord::status`], and how many times it binds the
@@ -1028,6 +1579,61 @@ fn event_from_row(row: &SqliteRow) -> Result<EventRecord, sqlx::Error> {
             ScoringRules::from_storage(&rules).ok_or_else(|| {
                 decode_error("scoring_rules", format!("unknown scoring rules {rules:?}"))
             })?
+        },
+        streak: {
+            let total_rounds: Option<i64> = row.try_get("streak_total_rounds")?;
+            match total_rounds {
+                Some(total_rounds) => {
+                    let round_interval_secs: i64 = row
+                        .try_get::<Option<i64>, _>("streak_round_interval_secs")?
+                        .ok_or_else(|| {
+                            decode_error(
+                                "streak_round_interval_secs",
+                                "missing round_interval_secs on streak event",
+                            )
+                        })?;
+                    let observation_window_secs: i64 = row
+                        .try_get::<Option<i64>, _>("streak_observation_window_secs")?
+                        .ok_or_else(|| {
+                            decode_error(
+                                "streak_observation_window_secs",
+                                "missing observation_window_secs on streak event",
+                            )
+                        })?;
+                    let strikes_allowed: i64 = row
+                        .try_get::<Option<i64>, _>("streak_strikes_allowed")?
+                        .ok_or_else(|| {
+                            decode_error(
+                                "streak_strikes_allowed",
+                                "missing strikes_allowed on streak event",
+                            )
+                        })?;
+                    let pick_mode_str: String = row
+                        .try_get::<Option<String>, _>("streak_pick_mode")?
+                        .ok_or_else(|| {
+                            decode_error("streak_pick_mode", "missing pick_mode on streak event")
+                        })?;
+                    let pick_mode =
+                        StreakPickMode::from_storage(&pick_mode_str).ok_or_else(|| {
+                            decode_error(
+                                "streak_pick_mode",
+                                format!("unknown streak pick mode {pick_mode_str:?}"),
+                            )
+                        })?;
+                    Some(StreakConfig {
+                        total_rounds: u32::try_from(total_rounds)
+                            .map_err(|e| decode_error("streak_total_rounds", e))?,
+                        round_interval_secs: u64::try_from(round_interval_secs)
+                            .map_err(|e| decode_error("streak_round_interval_secs", e))?,
+                        observation_window_secs: u64::try_from(observation_window_secs)
+                            .map_err(|e| decode_error("streak_observation_window_secs", e))?,
+                        strikes_allowed: u32::try_from(strikes_allowed)
+                            .map_err(|e| decode_error("streak_strikes_allowed", e))?,
+                        pick_mode,
+                    })
+                }
+                None => None,
+            }
         },
     })
 }

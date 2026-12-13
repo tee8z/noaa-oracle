@@ -1771,3 +1771,209 @@ async fn lines_events_need_a_line_for_every_pick() {
     assert_eq!(event.scoring_rules, ScoringRules::Fixed);
     assert!(event.lines.is_empty());
 }
+
+/// Full multi-round Streak / Survivor lifecycle:
+/// - Creates a 4-week 1-strike Avoid-Tail event.
+/// - Registers 3 entries without upfront picks and verifies the signed `Terms::Streak` statement.
+/// - Round 1: Entry 0 & Entry 1 win; Entry 2 loses and is eliminated.
+/// - Round 2: Entry 0 picks & wins; Entry 1 forgets to pick (eliminated via MissedPick).
+/// - Sole survivor (Entry 0) triggers immediate early attestation weeks before `signing_date`.
+#[tokio::test]
+async fn streak_event_lifecycle_weekly_picks_missed_pick_and_early_attestation() {
+    use crate::helpers::signed;
+    use axum::http::Method;
+    use oracle::{
+        CreateEvent, EventRoundsResponse, StreakConfig, StreakEliminationReason, StreakPickMode,
+        StreakPickOutcome, StreakPrediction, scoring::ScoringRules,
+    };
+
+    let test_app = app_with_weather().await;
+    let now = test_app.clock.now();
+    test_app
+        .state
+        .database
+        .replace_line_fits(
+            "noaa_weather",
+            24,
+            vec![
+                fitted_line(now, "KORD", "temp_high", -1.5, 1.5),
+                fitted_line(now, "KSAW", "temp_high", -2.5, 0.5),
+                fitted_line(now, "", "temp_high", -2.0, 2.0),
+                fitted_line(now, "", "temp_low", -1.5, 1.5),
+                fitted_line(now, "", "wind_speed", -1.5, 1.5),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let start = now + Duration::hours(1);
+    let round_interval = 7 * 86_400u64;
+    let total_rounds = 4u32;
+    let end = start + Duration::seconds((total_rounds as i64) * (round_interval as i64));
+    let create = CreateEvent {
+        id: Uuid::now_v7(),
+        source: None,
+        start_observation_date: start,
+        end_observation_date: end,
+        signing_date: end + Duration::hours(3),
+        locations: vec!["KORD".into(), "KSAW".into()],
+        number_of_values_per_entry: 1,
+        total_allowed_entries: 3,
+        number_of_places_win: 1,
+        scoring_fields: None,
+        unlisted: false,
+        scoring_rules: Some(ScoringRules::Streak),
+        lines_from_event: None,
+        streak: Some(StreakConfig {
+            total_rounds,
+            round_interval_secs: round_interval,
+            observation_window_secs: 86_400,
+            strikes_allowed: 1,
+            pick_mode: StreakPickMode::AvoidTail,
+        }),
+    };
+    let (status, body) = test_app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+    assert_eq!(event.scoring_rules, ScoringRules::Streak);
+    assert_eq!(event.streak.unwrap().total_rounds, 4);
+
+    // Entries register without upfront picks (upfront picks are rejected).
+    let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+    let entries: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"id": id, "event_id": event.id}))
+        .collect();
+    let (status, body) = test_app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Signed statement commits to `Terms::Streak`.
+    let loaded = fetch(&test_app, event.id).await;
+    let signed_stmt = loaded.statement.as_ref().expect("statement signed");
+    let oracle::statement::Terms::Streak(terms) = &signed_stmt.statement.terms else {
+        panic!("expected streak terms");
+    };
+    assert_eq!(terms.total_rounds, 4);
+    assert_eq!(terms.strikes_allowed, 1);
+
+    // Move into Round 1 pick window (between open_at and obs_start).
+    test_app.clock.set(start + Duration::hours(2));
+    let rounds: EventRoundsResponse = test_app
+        .get_json(&format!("/oracle/events/{}/rounds", event.id))
+        .await;
+    assert_eq!(rounds.current_round, Some(1));
+    assert_eq!(rounds.rounds.len(), 4);
+    assert!(!rounds.rounds[0].lines.is_empty());
+
+    // Submit Round 1 picks (KORD temp_high miss = +5, band [-1.5, 1.5]):
+    // Entry 0: KORD temp_high NotUnder -> WIN (+50 margin)
+    // Entry 1: KSAW wind_speed NotUnder (miss = +3, band [-1.5, 1.5]) -> WIN (+38 margin)
+    // Entry 2: KORD temp_high NotOver (miss = +5 > 1.5) -> LOSS (eliminated!)
+    for (entry_id, target, metric, pred) in [
+        (ids[0], "KORD", "temp_high", StreakPrediction::NotUnder),
+        (ids[1], "KSAW", "wind_speed", StreakPrediction::NotUnder),
+        (ids[2], "KORD", "temp_high", StreakPrediction::NotOver),
+    ] {
+        let pick_body = serde_json::to_vec(&json!({
+            "entry_id": entry_id,
+            "target": target,
+            "metric": metric,
+            "prediction": pred,
+        }))
+        .unwrap();
+        let path = format!("/oracle/events/{}/rounds/1/picks", event.id);
+        let (status, resp) = test_app
+            .send(signed(
+                Method::POST,
+                &path,
+                pick_body,
+                &test_app.coordinator,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+    }
+
+    // Advance past Round 1 settlement delay (end + 2h) and settle Round 1.
+    let r1_end = rounds.rounds[0].end_observation_date;
+    test_app.clock.set(r1_end + Duration::hours(2));
+    test_app.run_etl().await;
+
+    let after_r1: EventRoundsResponse = test_app
+        .get_json(&format!("/oracle/events/{}/rounds", event.id))
+        .await;
+    assert_eq!(after_r1.current_round, Some(2));
+    assert_eq!(after_r1.rounds[0].picks[0].outcome, StreakPickOutcome::Win);
+    assert_eq!(after_r1.rounds[0].picks[1].outcome, StreakPickOutcome::Win);
+    assert_eq!(after_r1.rounds[0].picks[2].outcome, StreakPickOutcome::Loss);
+    let s2 = after_r1
+        .standings
+        .iter()
+        .find(|s| s.entry_id == ids[2])
+        .unwrap();
+    assert!(!s2.alive);
+    assert_eq!(s2.eliminated_round, Some(1));
+    assert_eq!(s2.elimination_reason, Some(StreakEliminationReason::Loss));
+
+    // Eliminated Entry 2 cannot submit a Round 2 pick.
+    let path_r2 = format!("/oracle/events/{}/rounds/2/picks", event.id);
+    let (status, _) = test_app
+        .send(signed(
+            Method::POST,
+            &path_r2,
+            serde_json::to_vec(&json!({
+                "entry_id": ids[2],
+                "target": "KORD",
+                "metric": "temp_high",
+                "prediction": StreakPrediction::NotUnder,
+            }))
+            .unwrap(),
+            &test_app.coordinator,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Round 2: Entry 0 picks & wins; Entry 1 forgets to pick (MissedPick -> eliminated).
+    let (status, resp) = test_app
+        .send(signed(
+            Method::POST,
+            &path_r2,
+            serde_json::to_vec(&json!({
+                "entry_id": ids[0],
+                "target": "KORD",
+                "metric": "temp_high",
+                "prediction": StreakPrediction::NotUnder,
+            }))
+            .unwrap(),
+            &test_app.coordinator,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+
+    // Advance past Round 2 settlement delay (still 2 weeks before signing_date!).
+    let r2_end = after_r1.rounds[1].end_observation_date;
+    test_app.clock.set(r2_end + Duration::hours(2));
+    test_app.run_etl().await;
+
+    // Early attestation: Entry 0 is sole survivor and wins immediately!
+    let finished = fetch(&test_app, event.id).await;
+    assert_eq!(finished.status, EventStatus::Signed);
+    assert_attests(&test_app, &finished, &[0]);
+
+    let final_rounds: EventRoundsResponse = test_app
+        .get_json(&format!("/oracle/events/{}/rounds", event.id))
+        .await;
+    assert_eq!(final_rounds.current_round, None);
+    let s1 = final_rounds
+        .standings
+        .iter()
+        .find(|s| s.entry_id == ids[1])
+        .unwrap();
+    assert!(!s1.alive);
+    assert_eq!(s1.eliminated_round, Some(2));
+    assert_eq!(
+        s1.elimination_reason,
+        Some(StreakEliminationReason::MissedPick)
+    );
+}

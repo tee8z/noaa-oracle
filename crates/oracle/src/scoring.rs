@@ -30,6 +30,19 @@ pub const SHOWDOWN_OU_SCALE: f64 = 12.5;
 /// Floor on half-band width so tiny/degenerate bands keep finite, well-scaled bonuses.
 pub const SHOWDOWN_MIN_HALF_WIDTH: f64 = 0.25;
 
+/// Streak base-score packing: `alive_bonus + best_streak * 10_000 + best_margin`.
+/// Max margin across 52 rounds at +50 tenths/round is 2,600 (< 10_000).
+pub const STREAK_MARGIN_SCALE: u64 = 10_000;
+/// Bonus added to surviving entries in elimination modes (`strikes_allowed > 0`)
+/// so active survivors always outrank eliminated entries with equal streak counts.
+pub const STREAK_ALIVE_BONUS: u64 = 10_000_000;
+/// Bounds on configurable Streak season parameters.
+pub const MIN_STREAK_ROUNDS: u32 = 2;
+pub const MAX_STREAK_ROUNDS: u32 = 52;
+pub const MIN_STREAK_ROUND_INTERVAL_SECS: u64 = 12 * 60 * 60;
+pub const MAX_STREAK_ROUND_INTERVAL_SECS: u64 = 14 * 24 * 60 * 60;
+pub const MAX_STREAK_STRIKES: u32 = 3;
+
 /// How an event scores its picks. Chosen when the event is created and
 /// stored with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -47,6 +60,10 @@ pub enum ScoringRules {
     /// past the cut or Par bullseye closeness, and each entry stars one 2×
     /// Captain pick.
     Showdown,
+    /// Multi-round weekly Streak / Survivor against per-round frozen lines:
+    /// surviving players submit 1 pick per round; longest streak (with
+    /// cumulative margin-of-victory tiebreaker) wins the pool.
+    Streak,
 }
 
 impl ScoringRules {
@@ -55,25 +72,199 @@ impl ScoringRules {
             Self::Fixed => "fixed",
             Self::Lines => "lines",
             Self::Showdown => "showdown",
+            Self::Streak => "streak",
         }
     }
 
     pub fn from_storage(value: &str) -> Option<Self> {
-        [Self::Fixed, Self::Lines, Self::Showdown]
+        [Self::Fixed, Self::Lines, Self::Showdown, Self::Streak]
             .into_iter()
             .find(|rules| rules.as_str() == value)
     }
 
     /// Whether this scoring rule freezes and scores against per-target lines.
     pub fn uses_lines(self) -> bool {
-        matches!(self, Self::Lines | Self::Showdown)
+        matches!(self, Self::Lines | Self::Showdown | Self::Streak)
     }
 
-    /// Format a `base_score` for human display (`63.4` for Showdown, `50` otherwise).
+    /// Whether this scoring rule runs multi-round weekly Streak / Survivor picks.
+    pub fn is_streak(self) -> bool {
+        matches!(self, Self::Streak)
+    }
+
+    /// Format a `base_score` for human display (`63.4` for Showdown, `4w (+12.5)` for Streak,
+    /// `50` otherwise).
     pub fn format_points(self, base_score: u64) -> String {
         match self {
             Self::Showdown => format!("{}.{}", base_score / 10, base_score % 10),
+            Self::Streak => {
+                let packed = base_score % STREAK_ALIVE_BONUS;
+                let streak = packed / STREAK_MARGIN_SCALE;
+                let margin = packed % STREAK_MARGIN_SCALE;
+                if margin == 0 {
+                    format!("{streak}w")
+                } else {
+                    format!("{streak}w (+{}.{})", margin / 10, margin % 10)
+                }
+            }
             Self::Fixed | Self::Lines => base_score.to_string(),
+        }
+    }
+}
+
+/// How each weekly Streak pick is judged against the round's calibrated line band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakPickMode {
+    /// Binary "Avoid One Tail" on the calibrated 3-way line band (~67% win rate):
+    /// `not_under` wins on Par or Over (`miss >= lower`), `not_over` wins on Par or Under
+    /// (`miss <= upper`).
+    #[default]
+    AvoidTail,
+}
+
+impl StreakPickMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AvoidTail => "avoid_tail",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        [Self::AvoidTail]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
+/// A single weekly pick direction in a Streak / Survivor round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakPrediction {
+    /// Avoid Under: wins when `observed - baseline >= lower` (Par or Over).
+    NotUnder,
+    /// Avoid Over: wins when `observed - baseline <= upper` (Par or Under).
+    NotOver,
+}
+
+impl StreakPrediction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotUnder => "not_under",
+            Self::NotOver => "not_over",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        [Self::NotUnder, Self::NotOver]
+            .into_iter()
+            .find(|pred| pred.as_str() == value)
+    }
+}
+
+/// Settlement outcome of a single Streak round pick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakPickOutcome {
+    #[default]
+    Pending,
+    Win,
+    Loss,
+    /// Station observation/baseline unavailable past round grace: survives with no strike.
+    Push,
+}
+
+impl StreakPickOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Win => "win",
+            Self::Loss => "loss",
+            Self::Push => "push",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        [Self::Pending, Self::Win, Self::Loss, Self::Push]
+            .into_iter()
+            .find(|outcome| outcome.as_str() == value)
+    }
+}
+
+/// Why an entry was eliminated from a Streak competition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakEliminationReason {
+    Loss,
+    MissedPick,
+}
+
+impl StreakEliminationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loss => "loss",
+            Self::MissedPick => "missed_pick",
+        }
+    }
+
+    pub fn from_storage(value: &str) -> Option<Self> {
+        [Self::Loss, Self::MissedPick]
+            .into_iter()
+            .find(|reason| reason.as_str() == value)
+    }
+}
+
+/// Configurable season parameters for a `streak` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreakConfig {
+    /// Total rounds in the season (2–52, typically 12 weeks).
+    pub total_rounds: u32,
+    /// Cadence between consecutive rounds in seconds (12h–14d, default 604800 = 7d).
+    pub round_interval_secs: u64,
+    /// Duration of each round's NOAA observation window in seconds (e.g. 86400 = 24h).
+    pub observation_window_secs: u64,
+    /// Elimination mode: `1` = 1-Strike Survivor (default), `2` = 2-Strike Mulligan,
+    /// `0` = ESPN Streak Reset (a loss resets current streak to 0; missed pick eliminates).
+    #[serde(default = "default_strikes_allowed")]
+    pub strikes_allowed: u32,
+    /// How picks are scored against the round's calibrated band.
+    #[serde(default)]
+    pub pick_mode: StreakPickMode,
+}
+
+fn default_strikes_allowed() -> u32 {
+    1
+}
+
+/// Per-entry standing tracked across rounds of a Streak event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct StreakStanding {
+    pub entry_id: Uuid,
+    pub alive: bool,
+    pub strikes: u32,
+    pub current_streak: u32,
+    pub current_margin: u64,
+    pub best_streak: u32,
+    pub best_margin: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eliminated_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elimination_reason: Option<StreakEliminationReason>,
+}
+
+impl StreakStanding {
+    pub fn initial(entry_id: Uuid) -> Self {
+        Self {
+            entry_id,
+            alive: true,
+            strikes: 0,
+            current_streak: 0,
+            current_margin: 0,
+            best_streak: 0,
+            best_margin: 0,
+            eliminated_round: None,
+            elimination_reason: None,
         }
     }
 }
@@ -195,6 +386,171 @@ pub fn showdown_settled_cuts(band: Band) -> (f64, f64) {
     let half = ((band.upper - band.lower) / 2.0).max(SHOWDOWN_MIN_HALF_WIDTH);
     let cap_reach = (SHOWDOWN_MAX_BONUS_TENTHS as f64 / SHOWDOWN_OU_SCALE) * half;
     (band.lower - cap_reach, band.upper + cap_reach)
+}
+
+/// Evaluates one weekly Streak `avoid_tail` pick against `band` and `reading`.
+///
+/// Returns `None` when baseline or observed is missing or non-finite.
+/// Otherwise returns `Some((won, margin_tenths))` where `margin_tenths` is in
+/// `0..=50` on a winning pick (distance inside the winning region normalized by
+/// half-band width, capped at 4 half-bands past the losing cut) and `0` on a loss.
+pub fn streak_pick_result(
+    prediction: StreakPrediction,
+    pick_mode: StreakPickMode,
+    band: Band,
+    reading: &Reading,
+) -> Option<(bool, u64)> {
+    let (Some(baseline), Some(observed)) = (reading.baseline, reading.observed) else {
+        return None;
+    };
+    if !baseline.is_finite() || !observed.is_finite() {
+        return None;
+    }
+    let miss = observed - baseline;
+    let half = ((band.upper - band.lower) / 2.0).max(SHOWDOWN_MIN_HALF_WIDTH);
+    match pick_mode {
+        StreakPickMode::AvoidTail => match prediction {
+            StreakPrediction::NotUnder => {
+                if miss >= band.lower {
+                    let margin = (((miss - band.lower) / half) * SHOWDOWN_OU_SCALE)
+                        .clamp(0.0, SHOWDOWN_MAX_BONUS_TENTHS as f64)
+                        .round() as u64;
+                    Some((true, margin.min(SHOWDOWN_MAX_BONUS_TENTHS)))
+                } else {
+                    Some((false, 0))
+                }
+            }
+            StreakPrediction::NotOver => {
+                if miss <= band.upper {
+                    let margin = (((band.upper - miss) / half) * SHOWDOWN_OU_SCALE)
+                        .clamp(0.0, SHOWDOWN_MAX_BONUS_TENTHS as f64)
+                        .round() as u64;
+                    Some((true, margin.min(SHOWDOWN_MAX_BONUS_TENTHS)))
+                } else {
+                    Some((false, 0))
+                }
+            }
+        },
+    }
+}
+
+/// Miss cuts at which an `avoid_tail` Streak pair is already decided at the
+/// maximum +5.0 margin despite a sensor outage.
+pub fn streak_settled_cuts(band: Band) -> (f64, f64) {
+    let half = ((band.upper - band.lower) / 2.0).max(SHOWDOWN_MIN_HALF_WIDTH);
+    let cap_reach = (SHOWDOWN_MAX_BONUS_TENTHS as f64 / SHOWDOWN_OU_SCALE) * half;
+    let low_cut = band.lower.min(band.upper - cap_reach);
+    let high_cut = band.upper.max(band.lower + cap_reach);
+    (low_cut, high_cut)
+}
+
+/// Applies one settled round outcome to `standing` in place.
+///
+/// `outcome = None` means the entry failed to submit a pick before the round's
+/// observation window started: the entry is immediately eliminated regardless
+/// of `strikes_allowed`.
+///
+/// `strikes_allowed == 0` is ESPN Streak Reset mode (a loss resets `current_streak`
+/// and `current_margin` to 0 while keeping the player alive).
+/// `strikes_allowed >= 1` is Survivor mode (strikes accumulate until
+/// `strikes >= strikes_allowed`, eliminating the player).
+pub fn apply_streak_round(
+    standing: &mut StreakStanding,
+    round_number: u32,
+    strikes_allowed: u32,
+    outcome: Option<(StreakPickOutcome, u64)>,
+) {
+    if !standing.alive {
+        return;
+    }
+    match outcome {
+        None => {
+            standing.alive = false;
+            standing.current_streak = 0;
+            standing.current_margin = 0;
+            standing.eliminated_round = Some(round_number);
+            standing.elimination_reason = Some(StreakEliminationReason::MissedPick);
+        }
+        Some((StreakPickOutcome::Win, margin_tenths)) => {
+            standing.current_streak = standing.current_streak.saturating_add(1);
+            standing.current_margin = standing.current_margin.saturating_add(margin_tenths);
+            if (standing.current_streak, standing.current_margin)
+                > (standing.best_streak, standing.best_margin)
+            {
+                standing.best_streak = standing.current_streak;
+                standing.best_margin = standing.current_margin;
+            }
+        }
+        Some((StreakPickOutcome::Loss, _)) => {
+            if strikes_allowed == 0 {
+                standing.current_streak = 0;
+                standing.current_margin = 0;
+            } else {
+                standing.strikes = standing.strikes.saturating_add(1);
+                if standing.strikes >= strikes_allowed {
+                    standing.alive = false;
+                    standing.eliminated_round = Some(round_number);
+                    standing.elimination_reason = Some(StreakEliminationReason::Loss);
+                }
+            }
+        }
+        Some((StreakPickOutcome::Push | StreakPickOutcome::Pending, _)) => {
+            // Unattestable station push: player survives with streak and strikes unchanged.
+        }
+    }
+}
+
+/// Packs a [`StreakStanding`] into the oracle's deterministic `base_score` so
+/// standard descending-`base_score`, ascending-UUIDv7 ranking selects the winner:
+///
+/// - In Survivor mode (`strikes_allowed > 0`), surviving entries outrank eliminated
+///   entries via [`STREAK_ALIVE_BONUS`].
+/// - Primary rank is `best_streak`, broken by cumulative `best_margin`.
+/// - Returns `0` when the entry has no wins and is not an active survivor of a
+///   settled round (so a Round 1 total wipeout where every player loses attests
+///   the refund-all outcome).
+pub fn streak_base_score(
+    standing: &StreakStanding,
+    strikes_allowed: u32,
+    settled_rounds: u32,
+) -> u64 {
+    let alive_survivor = strikes_allowed > 0 && standing.alive && settled_rounds > 0;
+    if standing.best_streak == 0 && !alive_survivor {
+        return 0;
+    }
+    let alive_part = if alive_survivor {
+        STREAK_ALIVE_BONUS
+    } else {
+        0
+    };
+    alive_part
+        + u64::from(standing.best_streak) * STREAK_MARGIN_SCALE
+        + standing.best_margin.min(STREAK_MARGIN_SCALE - 1)
+}
+
+/// Whether a Streak season is ready to attest after `settled_round` finishes.
+///
+/// - Final round settled: always complete.
+/// - Survivor mode (`strikes_allowed > 0`): completes early as soon as `<= 1`
+///   player remains alive (even for multi-place pools, every eliminated player's
+///   rank is already frozen).
+/// - ESPN Reset mode (`strikes_allowed == 0`): completes early only if all
+///   players have been eliminated via missed picks (`alive_count == 0`).
+pub fn streak_season_complete(
+    standings: &[StreakStanding],
+    settled_round: u32,
+    total_rounds: u32,
+    strikes_allowed: u32,
+) -> bool {
+    if settled_round >= total_rounds {
+        return true;
+    }
+    let alive_count = standings.iter().filter(|s| s.alive).count();
+    if strikes_allowed > 0 {
+        alive_count <= 1
+    } else {
+        alive_count == 0
+    }
 }
 
 pub fn pick_points(
@@ -704,6 +1060,185 @@ mod tests {
         assert_eq!(
             showdown_points(&ValueOptions::Par, band, &reading(10.0, f64::NAN), false),
             0
+        );
+    }
+
+    #[test]
+    fn streak_avoid_tail_scores_margin_and_handles_boundaries() {
+        let band = Band {
+            lower: -1.0,
+            upper: 1.0,
+        };
+        // NotUnder wins on miss >= -1.0 (Par or Over), loses below -1.0.
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 69.0)
+            ),
+            Some((true, 0))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 71.0)
+            ),
+            Some((true, 25))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 75.0)
+            ),
+            Some((true, 50))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 68.9)
+            ),
+            Some((false, 0))
+        );
+
+        // NotOver wins on miss <= 1.0 (Par or Under), loses above 1.0.
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotOver,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 71.0)
+            ),
+            Some((true, 0))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotOver,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 69.0)
+            ),
+            Some((true, 25))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotOver,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 66.0)
+            ),
+            Some((true, 50))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotOver,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 71.1)
+            ),
+            Some((false, 0))
+        );
+
+        // Missing or non-finite returns None.
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, f64::NAN)
+            ),
+            None
+        );
+
+        // Settled cuts lock max margin past 4 half-bands.
+        let (lo, hi) = streak_settled_cuts(band);
+        assert_eq!((lo, hi), (-3.0, 3.0));
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotOver,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 70.0 + lo)
+            ),
+            Some((true, 50))
+        );
+        assert_eq!(
+            streak_pick_result(
+                StreakPrediction::NotUnder,
+                StreakPickMode::AvoidTail,
+                band,
+                &reading(70.0, 70.0 + hi)
+            ),
+            Some((true, 50))
+        );
+    }
+
+    #[test]
+    fn streak_modes_handle_elimination_mulligan_reset_push_and_missed_picks() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+
+        // 1-Strike Survivor: Win, Push, Loss, MissedPick.
+        let mut s1 = StreakStanding::initial(a);
+        apply_streak_round(&mut s1, 1, 1, Some((StreakPickOutcome::Win, 30)));
+        assert!(s1.alive && s1.current_streak == 1 && s1.best_streak == 1 && s1.best_margin == 30);
+        apply_streak_round(&mut s1, 2, 1, Some((StreakPickOutcome::Push, 0)));
+        assert!(s1.alive && s1.current_streak == 1 && s1.strikes == 0);
+        apply_streak_round(&mut s1, 3, 1, Some((StreakPickOutcome::Loss, 0)));
+        assert!(!s1.alive);
+        assert_eq!(s1.eliminated_round, Some(3));
+        assert_eq!(s1.elimination_reason, Some(StreakEliminationReason::Loss));
+        assert_eq!(s1.best_streak, 1);
+        assert_eq!(s1.best_margin, 30);
+
+        // 2-Strike Mulligan: 1st loss absorbs a strike, 2nd loss eliminates.
+        let mut s2 = StreakStanding::initial(b);
+        apply_streak_round(&mut s2, 1, 2, Some((StreakPickOutcome::Win, 20)));
+        apply_streak_round(&mut s2, 2, 2, Some((StreakPickOutcome::Loss, 0)));
+        assert!(s2.alive && s2.strikes == 1 && s2.best_streak == 1);
+        apply_streak_round(&mut s2, 3, 2, Some((StreakPickOutcome::Win, 40)));
+        assert!(s2.alive && s2.best_streak == 2 && s2.best_margin == 60);
+        apply_streak_round(&mut s2, 4, 2, Some((StreakPickOutcome::Loss, 0)));
+        assert!(!s2.alive && s2.strikes == 2 && s2.eliminated_round == Some(4));
+
+        // ESPN Reset (strikes_allowed = 0): loss resets current_streak, preserves best_streak;
+        // missed pick eliminates.
+        let mut s3 = StreakStanding::initial(a);
+        apply_streak_round(&mut s3, 1, 0, Some((StreakPickOutcome::Win, 25)));
+        apply_streak_round(&mut s3, 2, 0, Some((StreakPickOutcome::Win, 15)));
+        assert_eq!((s3.best_streak, s3.best_margin), (2, 40));
+        apply_streak_round(&mut s3, 3, 0, Some((StreakPickOutcome::Loss, 0)));
+        assert!(s3.alive && s3.current_streak == 0 && s3.best_streak == 2 && s3.best_margin == 40);
+        apply_streak_round(&mut s3, 4, 0, None);
+        assert!(!s3.alive);
+        assert_eq!(
+            s3.elimination_reason,
+            Some(StreakEliminationReason::MissedPick)
+        );
+        assert_eq!((s3.best_streak, s3.best_margin), (2, 40));
+
+        // Base score packing & early completion.
+        let mut winner = StreakStanding::initial(a);
+        let mut loser = StreakStanding::initial(b);
+        apply_streak_round(&mut winner, 1, 1, Some((StreakPickOutcome::Win, 10)));
+        apply_streak_round(&mut loser, 1, 1, Some((StreakPickOutcome::Loss, 0)));
+        assert!(streak_season_complete(
+            &[winner.clone(), loser.clone()],
+            1,
+            12,
+            1
+        ));
+        assert!(streak_base_score(&winner, 1, 1) > streak_base_score(&loser, 1, 1));
+        assert_eq!(streak_base_score(&loser, 1, 1), 0);
+        assert_eq!(
+            ScoringRules::Streak.format_points(streak_base_score(&winner, 1, 1)),
+            "1w (+1.0)"
         );
     }
 }

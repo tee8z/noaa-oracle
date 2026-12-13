@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
     Event,
-    scoring::{self, ScoringRules},
+    scoring::{self, ScoringRules, StreakPickMode},
 };
 
 /// Domain tag of the statement's BIP340 tagged hash.
@@ -85,6 +85,27 @@ pub struct RankingOutcomes {
 pub enum Terms {
     /// Predictions scored against values observed over a window, such as NOAA weather
     Observation(ObservationTerms),
+    /// Multi-round weekly Streak / Survivor competition scored against per-round calibrated lines
+    Streak(StreakTerms),
+}
+
+/// The terms of a multi-round Streak / Survivor event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StreakTerms {
+    pub source: String,
+    /// Season kickoff / Round 1 open timestamp, UNIX seconds
+    pub start_observation_date: i64,
+    /// Final round observation end timestamp, UNIX seconds
+    pub end_observation_date: i64,
+    /// What the source observes: NOAA station ids for `noaa_weather`
+    pub targets: Vec<String>,
+    pub scoring_fields: Vec<String>,
+    pub total_rounds: u32,
+    pub round_interval_secs: u64,
+    pub observation_window_secs: u64,
+    pub strikes_allowed: u32,
+    pub pick_mode: StreakPickMode,
 }
 
 /// The terms of an event scored against observed values.
@@ -159,32 +180,48 @@ impl Statement {
                 number_of_places_win: count(event.number_of_places_win)?,
                 entry_ids,
             }),
-            terms: Terms::Observation(ObservationTerms {
-                source: event.source.clone(),
-                start_observation_date: event.start_observation_date.unix_timestamp(),
-                end_observation_date: event.end_observation_date.unix_timestamp(),
-                targets: event.locations.clone(),
-                scoring_fields: event.scoring_fields.clone(),
-                number_of_values_per_entry: count(event.number_of_values_per_entry)?,
-                scoring_rules: event.scoring_rules,
-                lines: {
-                    let mut lines = event
-                        .lines
-                        .iter()
-                        .map(|line| {
-                            Some(LineTerms {
-                                target: line.target.clone(),
-                                metric: line.metric.clone(),
-                                lower: line.lower,
-                                upper: line.upper,
-                                window_hours: u32::try_from(line.window_hours).ok()?,
+            terms: if event.scoring_rules.is_streak() {
+                let streak = event.streak?;
+                Terms::Streak(StreakTerms {
+                    source: event.source.clone(),
+                    start_observation_date: event.start_observation_date.unix_timestamp(),
+                    end_observation_date: event.end_observation_date.unix_timestamp(),
+                    targets: event.locations.clone(),
+                    scoring_fields: event.scoring_fields.clone(),
+                    total_rounds: streak.total_rounds,
+                    round_interval_secs: streak.round_interval_secs,
+                    observation_window_secs: streak.observation_window_secs,
+                    strikes_allowed: streak.strikes_allowed,
+                    pick_mode: streak.pick_mode,
+                })
+            } else {
+                Terms::Observation(ObservationTerms {
+                    source: event.source.clone(),
+                    start_observation_date: event.start_observation_date.unix_timestamp(),
+                    end_observation_date: event.end_observation_date.unix_timestamp(),
+                    targets: event.locations.clone(),
+                    scoring_fields: event.scoring_fields.clone(),
+                    number_of_values_per_entry: count(event.number_of_values_per_entry)?,
+                    scoring_rules: event.scoring_rules,
+                    lines: {
+                        let mut lines = event
+                            .lines
+                            .iter()
+                            .map(|line| {
+                                Some(LineTerms {
+                                    target: line.target.clone(),
+                                    metric: line.metric.clone(),
+                                    lower: line.lower,
+                                    upper: line.upper,
+                                    window_hours: u32::try_from(line.window_hours).ok()?,
+                                })
                             })
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    lines.sort_by(|a, b| (&a.target, &a.metric).cmp(&(&b.target, &b.metric)));
-                    lines
-                },
-            }),
+                            .collect::<Option<Vec<_>>>()?;
+                        lines.sort_by(|a, b| (&a.target, &a.metric).cmp(&(&b.target, &b.metric)));
+                        lines
+                    },
+                })
+            },
         })
     }
 
@@ -246,6 +283,19 @@ impl Statement {
                     message.extend_from_slice(&line.upper.to_be_bytes());
                     message.extend_from_slice(&line.window_hours.to_be_bytes());
                 }
+            }
+            Terms::Streak(terms) => {
+                try_put_string(&mut message, "streak")?;
+                try_put_string(&mut message, &terms.source)?;
+                message.extend_from_slice(&terms.start_observation_date.to_be_bytes());
+                message.extend_from_slice(&terms.end_observation_date.to_be_bytes());
+                try_put_strings(&mut message, &terms.targets)?;
+                try_put_strings(&mut message, &terms.scoring_fields)?;
+                message.extend_from_slice(&terms.total_rounds.to_be_bytes());
+                message.extend_from_slice(&terms.round_interval_secs.to_be_bytes());
+                message.extend_from_slice(&terms.observation_window_secs.to_be_bytes());
+                message.extend_from_slice(&terms.strikes_allowed.to_be_bytes());
+                try_put_string(&mut message, terms.pick_mode.as_str())?;
             }
         }
         Ok(message)
@@ -369,6 +419,48 @@ mod tests {
     fn observation(statement: &mut Statement) -> &mut ObservationTerms {
         match &mut statement.terms {
             Terms::Observation(terms) => terms,
+            Terms::Streak(_) => panic!("expected observation terms"),
+        }
+    }
+
+    fn streak_statement() -> Statement {
+        let start = 1_790_000_000;
+        let round_interval = 7 * 86_400;
+        let total_rounds = 12;
+        let end = start + (total_rounds as i64) * (round_interval as i64);
+        Statement {
+            event_id: Uuid::from_str("01926f3a-0000-7000-8000-0000000000bb").unwrap(),
+            signing_date: end + 3 * 3600,
+            expiry: (end + 3 * 3600 + 86_400) as u32,
+            nonce_point: Point::from_hex(
+                "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            )
+            .unwrap(),
+            outcomes: Outcomes::Ranking(RankingOutcomes {
+                number_of_places_win: 1,
+                entry_ids: (1..=3)
+                    .map(|entry| Uuid::from_u128(0x01926f3a_0000_7000_8000_000000000000 | entry))
+                    .collect(),
+            }),
+            terms: Terms::Streak(StreakTerms {
+                source: "noaa_weather".into(),
+                start_observation_date: start,
+                end_observation_date: end,
+                targets: vec!["KORD".into(), "KSAW".into()],
+                scoring_fields: vec!["temp_high".into(), "temp_low".into(), "wind_speed".into()],
+                total_rounds,
+                round_interval_secs: round_interval,
+                observation_window_secs: 86_400,
+                strikes_allowed: 1,
+                pick_mode: StreakPickMode::AvoidTail,
+            }),
+        }
+    }
+
+    fn streak(statement: &mut Statement) -> &mut StreakTerms {
+        match &mut statement.terms {
+            Terms::Streak(terms) => terms,
+            Terms::Observation(_) => panic!("expected streak terms"),
         }
     }
 
@@ -515,6 +607,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streak_statement_commits_to_every_field_and_roundtrips() {
+        let base = streak_statement();
+        let json = serde_json::to_value(&base).unwrap();
+        assert_eq!(json["terms"]["kind"], "streak");
+        assert_eq!(json["terms"]["pick_mode"], "avoid_tail");
+        let parsed: Statement = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, base);
+
+        type Change = fn(&mut Statement);
+        let changes: &[(&str, Change)] = &[
+            ("source", |s| streak(s).source = "space_weather".into()),
+            ("start", |s| streak(s).start_observation_date += 1),
+            ("end", |s| streak(s).end_observation_date += 1),
+            ("targets", |s| streak(s).targets.reverse()),
+            ("scoring fields", |s| streak(s).scoring_fields.truncate(2)),
+            ("total rounds", |s| streak(s).total_rounds += 1),
+            ("round interval", |s| streak(s).round_interval_secs += 1),
+            ("obs window", |s| streak(s).observation_window_secs += 1),
+            ("strikes allowed", |s| streak(s).strikes_allowed = 2),
+        ];
+        for (name, change) in changes {
+            let mut changed = streak_statement();
+            change(&mut changed);
+            assert_ne!(changed.digest(), base.digest(), "{name}");
+        }
+        assert_ne!(base.digest(), statement().digest());
+        assert_eq!(base.message().len(), STREAK_MESSAGE_LENGTH);
+        assert_eq!(base.digest().to_lower_hex_string(), STREAK_DIGEST);
+    }
+
     const MESSAGE_LENGTH: usize = 304;
     const DIGEST: &str = "2b37e13098210b2216a8b101d8a6e16420101c9acb954c1a53d43c0e990303f4";
+    const STREAK_MESSAGE_LENGTH: usize = 247;
+    const STREAK_DIGEST: &str = "f7e2005827337e41b0d99f092863d3b013749aad703e458d137438c2ceaafbd4";
 }

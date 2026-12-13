@@ -17,16 +17,20 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    database::{AwaitingAttestation, Database, EntryScore, SettlementOutcome, WriteError},
+    database::{
+        AwaitingAttestation, Database, EntryScore, SettlementOutcome, SubmitStreakPickOutcome,
+        WriteError,
+    },
     events::{
         AWAITING_COLLECTION, AddEventEntry, BASELINE_UNAVAILABLE, CreateEvent,
         EXPIRY_AFTER_SIGNING, EntryRejection, Event, EventCounts, EventFilter, EventListQuery,
-        EventRecord, EventRejection, EventStatus, EventSummary, NewEvent, SettlementBlock,
-        WeatherEntry, validate_entries,
+        EventRecord, EventRejection, EventRoundsResponse, EventStatus, EventSummary, NewEvent,
+        SettlementBlock, StreakPickRejection, StreakRoundPick, StreakRoundRecord, StreakRoundView,
+        SubmitStreakPick, WeatherEntry, validate_entries,
     },
     lines::{self, Line, LinePair, LinePass, LineSettings},
     publication::{Publication, Stage},
-    scoring::{self, NotUuidV7, PickRule, Scored, ScoringRules},
+    scoring::{self, NotUuidV7, PickRule, Scored, ScoringRules, StreakPickOutcome, StreakStanding},
     signing::{AttestError, KeyError, SigningKey},
     sources::{
         LineCuts, ObservationWindow, OutcomeSource, PlannedBaseline, Reading, SourceError, Sources,
@@ -52,6 +56,8 @@ pub enum Error {
     InvalidEvent(#[from] EventRejection),
     #[error(transparent)]
     InvalidEntries(#[from] EntryRejection),
+    #[error(transparent)]
+    InvalidStreakPick(#[from] StreakPickRejection),
     #[error("invalid event filter: {0}")]
     InvalidFilter(#[from] uuid::Error),
     #[error("event {0} belongs to another coordinator")]
@@ -106,6 +112,15 @@ const COLLECTION_RUN: Duration = Duration::minutes(5);
 /// check waits for a new collection instead of a timer; a gap that outlasts
 /// it is retried with the growing wait.
 const COLLECTION_SETTLING: Duration = Duration::hours(2);
+
+/// Delay after a Streak round's observation window closes before strict
+/// round settlement runs, giving NOAA METAR/SHEF collections time to arrive.
+const STREAK_ROUND_SETTLE_DELAY: Duration = Duration::hours(2);
+
+/// How long after a Streak round's observation window closes the oracle waits
+/// for missing station observations before resolving unattestable picks as Push
+/// so one sensor outage cannot stall a multi-month season.
+const STREAK_ROUND_OUTAGE_GRACE: Duration = Duration::hours(12);
 
 /// What one processing pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -616,9 +631,16 @@ impl Oracle {
         })
         .await??;
         if new_event.scoring_rules.uses_lines() {
-            let window = ObservationWindow {
-                start: new_event.start_observation_date,
-                end: new_event.end_observation_date,
+            let window = if let Some(first_round) = new_event.rounds.first() {
+                ObservationWindow {
+                    start: first_round.start_observation_date,
+                    end: first_round.end_observation_date,
+                }
+            } else {
+                ObservationWindow {
+                    start: new_event.start_observation_date,
+                    end: new_event.end_observation_date,
+                }
             };
             new_event.lines = match lines_from_event {
                 Some(earlier) => self.lines_from_event(&new_event, earlier, window).await?,
@@ -633,7 +655,9 @@ impl Oracle {
                     .map_err(|missing| EventRejection::LinesUnavailable(missing.join(", ")))?,
             };
         }
-        self.require_baselines(&new_event).await?;
+        if !new_event.scoring_rules.is_streak() {
+            self.require_baselines(&new_event).await?;
+        }
         self.db.add_event(&new_event).await?;
         info!(
             "created event {} for {} with {} outcomes",
@@ -721,6 +745,191 @@ impl Oracle {
                 event: event_id,
                 entry: entry_id,
             })
+    }
+
+    /// Returns the full multi-round schedule, frozen per-round lines, picks,
+    /// readings, and player standings for a Streak event.
+    pub async fn get_event_rounds(&self, event_id: Uuid) -> Result<EventRoundsResponse, Error> {
+        let event = self
+            .db
+            .get_event(event_id)
+            .await?
+            .ok_or(Error::EventNotFound(event_id))?;
+        let Some(streak) = event.streak else {
+            return Err(StreakPickRejection::NotStreakEvent(event_id).into());
+        };
+        let now = self.now();
+        let rounds = self.db.event_rounds(event_id).await?;
+        let mut lines_by_round = self.db.round_lines(event_id).await?;
+        // Lazily freeze lines for the currently open round if ETL has not yet opened it.
+        for round in &rounds {
+            if round.settled_at.is_none()
+                && now >= round.open_at
+                && !lines_by_round.contains_key(&round.round_number)
+            {
+                let frozen = self
+                    .freeze_round_lines(&event, round, &lines_by_round)
+                    .await?;
+                if !frozen.is_empty() {
+                    lines_by_round.insert(round.round_number, frozen);
+                }
+            }
+        }
+        let mut picks_by_round = self.db.round_picks(event_id).await?;
+        let mut readings_by_round = self.db.round_readings(event_id).await?;
+        let standings = self.db.streak_standings(event_id).await?;
+        let current_round = if event.attestation.is_some() {
+            None
+        } else {
+            rounds
+                .iter()
+                .find(|r| r.settled_at.is_none())
+                .map(|r| r.round_number)
+        };
+        let round_views = rounds
+            .into_iter()
+            .map(|r| StreakRoundView {
+                round_number: r.round_number,
+                status: r.status(now),
+                open_at: r.open_at,
+                start_observation_date: r.start_observation_date,
+                end_observation_date: r.end_observation_date,
+                settled_at: r.settled_at,
+                lines: lines_by_round.remove(&r.round_number).unwrap_or_default(),
+                readings: readings_by_round
+                    .remove(&r.round_number)
+                    .unwrap_or_default(),
+                picks: picks_by_round.remove(&r.round_number).unwrap_or_default(),
+            })
+            .collect();
+        Ok(EventRoundsResponse {
+            event_id,
+            streak,
+            current_round,
+            standings,
+            rounds: round_views,
+        })
+    }
+
+    /// Submits or updates one entry's weekly pick for `round_number` of a Streak event.
+    pub async fn submit_streak_pick(
+        &self,
+        coordinator: NostrPublicKey,
+        event_id: Uuid,
+        round_number: u32,
+        pick: SubmitStreakPick,
+    ) -> Result<StreakRoundPick, Error> {
+        let Ok(coordinator) = coordinator.to_bech32();
+        let entry_id = pick.entry_id;
+        let target = pick.target.clone();
+        let metric = pick.metric.clone();
+        // Ensure lines are frozen for this round before accepting picks.
+        if let Some(event) = self.db.get_event(event_id).await?
+            && event.scoring_rules.is_streak()
+            && event.coordinator_pubkey == coordinator
+        {
+            let rounds = self.db.event_rounds(event_id).await?;
+            let lines_by_round = self.db.round_lines(event_id).await?;
+            if let Some(round) = rounds.iter().find(|r| r.round_number == round_number)
+                && self.now() >= round.open_at
+                && !lines_by_round.contains_key(&round_number)
+            {
+                let _ = self
+                    .freeze_round_lines(&event, round, &lines_by_round)
+                    .await;
+            }
+        }
+        match self
+            .db
+            .submit_streak_pick(
+                event_id,
+                round_number,
+                coordinator,
+                pick,
+                self.clock.clone(),
+            )
+            .await?
+        {
+            SubmitStreakPickOutcome::Saved(saved) => Ok(saved),
+            SubmitStreakPickOutcome::EventNotFound => Err(Error::EventNotFound(event_id)),
+            SubmitStreakPickOutcome::WrongCoordinator => Err(Error::WrongCoordinator(event_id)),
+            SubmitStreakPickOutcome::NotStreakEvent => {
+                Err(StreakPickRejection::NotStreakEvent(event_id).into())
+            }
+            SubmitStreakPickOutcome::EventFinalized => {
+                Err(StreakPickRejection::EventFinalized(event_id).into())
+            }
+            SubmitStreakPickOutcome::EntriesNotSubmitted => {
+                Err(StreakPickRejection::EntriesNotSubmitted(event_id).into())
+            }
+            SubmitStreakPickOutcome::InvalidRound => Err(StreakPickRejection::InvalidRound {
+                event: event_id,
+                round: round_number,
+            }
+            .into()),
+            SubmitStreakPickOutcome::RoundNotOpen => Err(StreakPickRejection::RoundNotOpen {
+                round: round_number,
+            }
+            .into()),
+            SubmitStreakPickOutcome::RoundLocked => Err(StreakPickRejection::RoundLocked {
+                round: round_number,
+            }
+            .into()),
+            SubmitStreakPickOutcome::RoundSettled => Err(StreakPickRejection::RoundSettled {
+                round: round_number,
+            }
+            .into()),
+            SubmitStreakPickOutcome::EntryNotFound => Err(StreakPickRejection::EntryNotFound {
+                event: event_id,
+                entry: entry_id,
+            }
+            .into()),
+            SubmitStreakPickOutcome::EntryEliminated => {
+                Err(StreakPickRejection::EntryEliminated { entry: entry_id }.into())
+            }
+            SubmitStreakPickOutcome::UnknownLocation => {
+                Err(StreakPickRejection::UnknownLocation { location: target }.into())
+            }
+            SubmitStreakPickOutcome::UnscoredField => {
+                Err(StreakPickRejection::UnscoredField { field: metric }.into())
+            }
+        }
+    }
+
+    async fn freeze_round_lines(
+        &self,
+        event: &EventRecord,
+        round: &StreakRoundRecord,
+        existing: &HashMap<u32, Vec<Line>>,
+    ) -> Result<Vec<Line>, Error> {
+        let window = ObservationWindow {
+            start: round.start_observation_date,
+            end: round.end_observation_date,
+        };
+        let fallback_lines: Vec<Line> = if round.round_number > 1
+            && let Some(prev) = existing.get(&(round.round_number - 1))
+        {
+            prev.clone()
+        } else {
+            self.scoring_lines(event).await?
+        };
+        let lines = match self
+            .current_lines(&event.source, window, &event.locations, &event.metrics)
+            .await?
+        {
+            Ok(fresh) => fresh,
+            Err(_) => {
+                // Fall back per missing pair to the previous round's / event's frozen lines
+                // so a live multi-month season never stalls on a refit gap.
+                fallback_lines
+            }
+        };
+        if !lines.is_empty() {
+            self.db
+                .store_round_lines(event.id, round.round_number, lines.clone())
+                .await?;
+        }
+        Ok(lines)
     }
 
     /// Refreshes readings, scores entries, and attests events whose signing
@@ -1061,6 +1270,9 @@ impl Oracle {
         if self.now() >= event.signing_date.saturating_add(EXPIRY_AFTER_SIGNING) {
             return Ok(SettlementOutcome::Expired);
         }
+        if event.scoring_rules.is_streak() {
+            return self.refresh_streak_event(event).await;
+        }
         let source = self.source_for(event)?;
         let window = ObservationWindow {
             start: event.start_observation_date,
@@ -1097,7 +1309,7 @@ impl Oracle {
                         }
                     })
                     .collect(),
-                ScoringRules::Fixed => Vec::new(),
+                ScoringRules::Fixed | ScoringRules::Streak => Vec::new(),
             };
             let readings = source
                 .settlement_readings_with_lines(
@@ -1131,6 +1343,7 @@ impl Oracle {
                 .iter()
                 .find(|line| line.target == target && line.metric == metric)
                 .map(|line| PickRule::Showdown(line.band())),
+            ScoringRules::Streak => None,
         };
         let scored = entries
             .iter()
@@ -1148,6 +1361,292 @@ impl Oracle {
         }
         self.db.replace_readings(event.id, readings).await?;
         self.db.update_entry_scores(entry_scores(&scored)).await?;
+        Ok(SettlementOutcome::Unchanged)
+    }
+
+    /// Multi-round settlement loop for `streak` events: freezes lines for newly
+    /// opened rounds, refreshes provisional readings during active observation
+    /// windows, settles finished rounds (with station-outage push grace), and
+    /// attests early as soon as the season outcome is mathematically decided.
+    async fn refresh_streak_event(&self, event: &EventRecord) -> Result<SettlementOutcome, Error> {
+        let Some(config) = event.streak else {
+            return Err(SourceError::SettlementBlocked(format!(
+                "streak event {} is missing streak configuration",
+                event.id
+            ))
+            .into());
+        };
+        let entries = self.db.event_entries(event.id).await?;
+        if entries.is_empty() {
+            return Ok(SettlementOutcome::Unchanged);
+        }
+        let source = self.source_for(event)?;
+        let rounds = self.db.event_rounds(event.id).await?;
+        let mut lines_by_round = self.db.round_lines(event.id).await?;
+        let picks_by_round = self.db.round_picks(event.id).await?;
+        let mut standings = self.db.streak_standings(event.id).await?;
+        if standings.is_empty() {
+            standings = entries
+                .iter()
+                .map(|entry| StreakStanding::initial(entry.id))
+                .collect();
+        }
+        let now = self.now();
+        for round in &rounds {
+            if round.settled_at.is_some() {
+                continue;
+            }
+            if now < round.open_at {
+                break;
+            }
+            let round_lines = match lines_by_round.get(&round.round_number) {
+                Some(existing) if !existing.is_empty() => existing.clone(),
+                _ => {
+                    let frozen = self
+                        .freeze_round_lines(event, round, &lines_by_round)
+                        .await?;
+                    lines_by_round.insert(round.round_number, frozen.clone());
+                    frozen
+                }
+            };
+            if now < round.start_observation_date {
+                break;
+            }
+            let round_window = ObservationWindow {
+                start: round.start_observation_date,
+                end: round.end_observation_date,
+            };
+            let round_signing_date =
+                (round.end_observation_date + STREAK_ROUND_SETTLE_DELAY).min(event.signing_date);
+            if now < round_signing_date {
+                if let Ok(provisional) = source.readings(round_window, &event.locations).await {
+                    let _ = self.db.replace_readings(event.id, provisional).await;
+                }
+                break;
+            }
+            // Round settlement delay has passed: settle this round.
+            let round_picks = picks_by_round
+                .get(&round.round_number)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let alive_ids: HashSet<Uuid> = standings
+                .iter()
+                .filter(|s| s.alive)
+                .map(|s| s.entry_id)
+                .collect();
+            let active_picks: Vec<&StreakRoundPick> = round_picks
+                .iter()
+                .filter(|p| alive_ids.contains(&p.entry_id))
+                .collect();
+            let picked_targets: Vec<String> = {
+                let mut set = HashSet::new();
+                active_picks
+                    .iter()
+                    .filter(|p| set.insert(p.target.clone()))
+                    .map(|p| p.target.clone())
+                    .collect()
+            };
+            let picked_metrics: Vec<String> = {
+                let mut set = HashSet::new();
+                active_picks
+                    .iter()
+                    .filter(|p| set.insert(p.metric.clone()))
+                    .map(|p| p.metric.clone())
+                    .collect()
+            };
+            let outage_deadline =
+                (round.end_observation_date + STREAK_ROUND_OUTAGE_GRACE).min(event.signing_date);
+            let round_readings = if picked_targets.is_empty() {
+                Vec::new()
+            } else {
+                let cuts: Vec<LineCuts> = round_lines
+                    .iter()
+                    .filter(|l| {
+                        picked_targets.contains(&l.target) && picked_metrics.contains(&l.metric)
+                    })
+                    .map(|line| {
+                        let (lower, upper) = scoring::streak_settled_cuts(line.band());
+                        LineCuts {
+                            target: line.target.clone(),
+                            metric: line.metric.clone(),
+                            lower,
+                            upper,
+                        }
+                    })
+                    .collect();
+                match source
+                    .settlement_readings_with_lines(
+                        round_window,
+                        &picked_targets,
+                        round_signing_date,
+                        &picked_metrics,
+                        &cuts,
+                    )
+                    .await
+                {
+                    Ok(readings) => {
+                        let missing = active_picks.iter().any(|pick| {
+                            !readings.iter().any(|r| {
+                                r.target == pick.target
+                                    && r.metric == pick.metric
+                                    && r.baseline.is_some_and(f64::is_finite)
+                                    && r.observed.is_some_and(f64::is_finite)
+                            })
+                        });
+                        if missing && now < outage_deadline {
+                            return Err(SourceError::SettlementBlocked(format!(
+                                "streak event {} round {} awaiting verified readings",
+                                event.id, round.round_number
+                            ))
+                            .into());
+                        }
+                        readings
+                    }
+                    Err(error) if now < outage_deadline => return Err(error.into()),
+                    Err(error) => {
+                        warn!(
+                            "streak event {} round {} passed outage grace ({}); resolving missing picks as push",
+                            event.id, round.round_number, error
+                        );
+                        source
+                            .readings(round_window, &picked_targets)
+                            .await
+                            .unwrap_or_default()
+                    }
+                }
+            };
+            let mut pick_results: Vec<(Uuid, StreakPickOutcome, u64)> = Vec::new();
+            for standing in &mut standings {
+                if !standing.alive {
+                    continue;
+                }
+                let maybe_pick = active_picks
+                    .iter()
+                    .find(|p| p.entry_id == standing.entry_id);
+                match maybe_pick {
+                    None => {
+                        scoring::apply_streak_round(
+                            standing,
+                            round.round_number,
+                            config.strikes_allowed,
+                            None,
+                        );
+                    }
+                    Some(pick) => {
+                        let band = round_lines
+                            .iter()
+                            .find(|l| l.target == pick.target && l.metric == pick.metric)
+                            .map(Line::band);
+                        let reading = round_readings
+                            .iter()
+                            .find(|r| r.target == pick.target && r.metric == pick.metric);
+                        let (outcome, margin) = match (band, reading) {
+                            (Some(band), Some(reading)) => match scoring::streak_pick_result(
+                                pick.prediction,
+                                config.pick_mode,
+                                band,
+                                reading,
+                            ) {
+                                Some((true, margin)) => (StreakPickOutcome::Win, margin),
+                                Some((false, _)) => (StreakPickOutcome::Loss, 0),
+                                None => (StreakPickOutcome::Push, 0),
+                            },
+                            _ => (StreakPickOutcome::Push, 0),
+                        };
+                        pick_results.push((standing.entry_id, outcome, margin));
+                        scoring::apply_streak_round(
+                            standing,
+                            round.round_number,
+                            config.strikes_allowed,
+                            Some((outcome, margin)),
+                        );
+                    }
+                }
+            }
+            let scored = standings
+                .iter()
+                .map(|standing| {
+                    let base = scoring::streak_base_score(
+                        standing,
+                        config.strikes_allowed,
+                        round.round_number,
+                    );
+                    Ok(Scored {
+                        id: standing.entry_id,
+                        base_score: base,
+                        total_score: scoring::total_score(standing.entry_id, base)?,
+                    })
+                })
+                .collect::<Result<Vec<Scored>, NotUuidV7>>()?;
+            let committed = self
+                .db
+                .settle_streak_round(
+                    event.id,
+                    round.round_number,
+                    now,
+                    round_readings.clone(),
+                    pick_results,
+                    standings.clone(),
+                    entry_scores(&scored),
+                )
+                .await?;
+            if committed {
+                info!(
+                    "streak event {} settled round {}/{} ({} alive)",
+                    event.id,
+                    round.round_number,
+                    config.total_rounds,
+                    standings.iter().filter(|s| s.alive).count()
+                );
+            }
+            if scoring::streak_season_complete(
+                &standings,
+                round.round_number,
+                config.total_rounds,
+                config.strikes_allowed,
+            ) {
+                return self.attest(event, &scored, round_readings).await;
+            }
+        }
+        // If all rounds were already settled before a crash/restart before attestation, attest now.
+        if rounds.iter().all(|r| r.settled_at.is_some())
+            || scoring::streak_season_complete(
+                &standings,
+                rounds
+                    .iter()
+                    .filter(|r| r.settled_at.is_some())
+                    .map(|r| r.round_number)
+                    .max()
+                    .unwrap_or(0),
+                config.total_rounds,
+                config.strikes_allowed,
+            )
+        {
+            let settled_rounds = rounds
+                .iter()
+                .filter(|r| r.settled_at.is_some())
+                .map(|r| r.round_number)
+                .max()
+                .unwrap_or(0);
+            if settled_rounds > 0 {
+                let scored = standings
+                    .iter()
+                    .map(|standing| {
+                        let base = scoring::streak_base_score(
+                            standing,
+                            config.strikes_allowed,
+                            settled_rounds,
+                        );
+                        Ok(Scored {
+                            id: standing.entry_id,
+                            base_score: base,
+                            total_score: scoring::total_score(standing.entry_id, base)?,
+                        })
+                    })
+                    .collect::<Result<Vec<Scored>, NotUuidV7>>()?;
+                return self.attest(event, &scored, Vec::new()).await;
+            }
+        }
         Ok(SettlementOutcome::Unchanged)
     }
 
@@ -1323,6 +1822,7 @@ mod tests {
             unlisted: false,
             scoring_rules: ScoringRules::Fixed,
             settled_without_entries_at: None,
+            streak: None,
         }
     }
 

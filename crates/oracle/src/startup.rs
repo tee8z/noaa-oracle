@@ -28,9 +28,9 @@ use crate::{
     routes::{
         add_event_entries, create_event, current_lines, daily_observations, dashboard_handler,
         download, event_detail_handler, events_handler, files, forecast_handler, forecasts,
-        get_event, get_event_entry, get_npub, get_pubkey, get_stations, health, healthy,
-        line_history, list_events, list_sources, observations, raw_data_handler, ready,
-        station_handler,
+        get_event, get_event_entry, get_event_rounds, get_npub, get_pubkey, get_stations, health,
+        healthy, line_history, list_events, list_sources, observations, raw_data_handler, ready,
+        station_handler, submit_streak_pick,
         ui::{docs_router, policy::content_security_policy},
         update_data, upload, warm_caches, weather_handler,
     },
@@ -1089,6 +1089,8 @@ impl AppState {
         crate::routes::events::get_event,
         crate::routes::events::add_event_entries,
         crate::routes::events::get_event_entry,
+        crate::routes::events::get_event_rounds,
+        crate::routes::events::submit_streak_pick,
         crate::routes::events::update_data,
         crate::routes::stations::forecasts,
         crate::routes::stations::observations,
@@ -1112,16 +1114,28 @@ impl AppState {
                 crate::lines::LineLevel,
                 crate::lines::LinePair,
                 crate::scoring::ScoringRules,
+                crate::scoring::StreakConfig,
+                crate::scoring::StreakEliminationReason,
+                crate::scoring::StreakPickMode,
+                crate::scoring::StreakPickOutcome,
+                crate::scoring::StreakPrediction,
+                crate::scoring::StreakStanding,
                 crate::scoring::Pick,
                 crate::sources::Reading,
                 crate::events::Event,
+                crate::events::EventRoundsResponse,
                 crate::events::EventSummary,
                 crate::events::SettlementBlock,
+                crate::events::StreakRoundPick,
+                crate::events::StreakRoundStatus,
+                crate::events::StreakRoundView,
+                crate::events::SubmitStreakPick,
                 crate::statement::Statement,
                 crate::statement::Outcomes,
                 crate::statement::RankingOutcomes,
                 crate::statement::Terms,
                 crate::statement::ObservationTerms,
+                crate::statement::StreakTerms,
                 crate::statement::SignedStatement,
                 crate::events::WeatherEntry,
                 crate::events::CaptainPick,
@@ -1359,6 +1373,11 @@ fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool)
         .route(
             "/oracle/events/{event_id}/entries/{entry_id}",
             get(get_event_entry),
+        )
+        .route("/oracle/events/{event_id}/rounds", get(get_event_rounds))
+        .route(
+            "/oracle/events/{event_id}/rounds/{round_number}/picks",
+            post(submit_streak_pick),
         )
         .with_state(app_state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

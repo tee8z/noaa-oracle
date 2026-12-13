@@ -17,9 +17,13 @@ use uuid::Uuid;
 pub use sole_writer::{WriteError, Writer as DatabaseWriter, is_sqlite_busy};
 
 use crate::{
-    events::{Entry, EventCounts, EventListQuery, EventRecord, NewEvent, SettlementBlock},
+    events::{
+        Entry, EventCounts, EventListQuery, EventRecord, NewEvent, SettlementBlock,
+        StreakRoundPick, StreakRoundRecord, SubmitStreakPick,
+    },
     lines::{Line, LinePair},
     publication::Stage,
+    scoring::{StreakPickOutcome, StreakStanding},
     sources::Reading,
 };
 
@@ -29,7 +33,7 @@ mod publication;
 #[cfg(test)]
 mod tests;
 
-pub use events::SubmitEntriesOutcome;
+pub use events::{SubmitEntriesOutcome, SubmitStreakPickOutcome};
 pub use publication::DuePublication;
 
 use events::{EventInsert, EventStore, SettleStoreError};
@@ -212,16 +216,157 @@ impl Database {
         self.events.get_stored_public_key(self.db.readers()).await
     }
 
-    /// Stores a new event with its lines, together.
+    /// Stores a new event with its lines and (for streak events) round schedule, together.
     pub async fn add_event(&self, event: &NewEvent) -> Result<(), WriteError> {
         let row = EventInsert::encode(event)?;
         let lines = event.lines.clone();
-        self.insert_event(row, lines).await
+        let rounds = event.rounds.clone();
+        self.insert_event(row, lines, rounds).await
     }
 
     #[sole_writer::write(conn)]
-    async fn insert_event(&self, row: EventInsert, lines: Vec<Line>) -> Result<(), WriteError> {
-        self.events.add_event(conn, &row, &lines).await
+    async fn insert_event(
+        &self,
+        row: EventInsert,
+        lines: Vec<Line>,
+        rounds: Vec<StreakRoundRecord>,
+    ) -> Result<(), WriteError> {
+        self.events.add_event(conn, &row, &lines, &rounds).await
+    }
+
+    /// Freezes lines for a Streak round once it opens (idempotent via INSERT OR IGNORE).
+    pub async fn store_round_lines(
+        &self,
+        event_id: Uuid,
+        round_number: u32,
+        lines: Vec<Line>,
+    ) -> Result<(), WriteError> {
+        self.retry_while_open(|| self.store_round_lines_once(event_id, round_number, lines.clone()))
+            .await
+    }
+
+    #[sole_writer::write(conn)]
+    async fn store_round_lines_once(
+        &self,
+        event_id: Uuid,
+        round_number: u32,
+        lines: Vec<Line>,
+    ) -> Result<(), WriteError> {
+        self.events
+            .store_round_lines(conn, event_id, round_number, &lines)
+            .await
+    }
+
+    /// Atomically submits or updates an entry's pick for a Streak round.
+    #[sole_writer::write(conn)]
+    pub async fn submit_streak_pick(
+        &self,
+        event_id: Uuid,
+        round_number: u32,
+        coordinator_pubkey: String,
+        pick: SubmitStreakPick,
+        clock: crate::oracle::Clock,
+    ) -> Result<SubmitStreakPickOutcome, WriteError> {
+        self.events
+            .submit_streak_pick(
+                conn,
+                event_id,
+                round_number,
+                &coordinator_pubkey,
+                &pick,
+                (clock)(),
+            )
+            .await
+    }
+
+    pub async fn event_rounds(
+        &self,
+        event_id: Uuid,
+    ) -> Result<Vec<StreakRoundRecord>, sqlx::Error> {
+        self.events.event_rounds(self.db.readers(), event_id).await
+    }
+
+    pub async fn round_lines(
+        &self,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<Line>>, sqlx::Error> {
+        self.events.round_lines(self.db.readers(), event_id).await
+    }
+
+    pub async fn round_picks(
+        &self,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<StreakRoundPick>>, sqlx::Error> {
+        self.events.round_picks(self.db.readers(), event_id).await
+    }
+
+    pub async fn round_readings(
+        &self,
+        event_id: Uuid,
+    ) -> Result<HashMap<u32, Vec<Reading>>, sqlx::Error> {
+        self.events
+            .round_readings(self.db.readers(), event_id)
+            .await
+    }
+
+    pub async fn streak_standings(
+        &self,
+        event_id: Uuid,
+    ) -> Result<Vec<StreakStanding>, sqlx::Error> {
+        self.events
+            .streak_standings(self.db.readers(), event_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn settle_streak_round(
+        &self,
+        event_id: Uuid,
+        round_number: u32,
+        settled_at: OffsetDateTime,
+        readings: Vec<Reading>,
+        pick_results: Vec<(Uuid, StreakPickOutcome, u64)>,
+        standings: Vec<StreakStanding>,
+        scores: Vec<EntryScore>,
+    ) -> Result<bool, WriteError> {
+        self.retry_while_open(|| {
+            self.settle_streak_round_once(
+                event_id,
+                round_number,
+                settled_at,
+                readings.clone(),
+                pick_results.clone(),
+                standings.clone(),
+                scores.clone(),
+            )
+        })
+        .await
+    }
+
+    #[sole_writer::write(conn)]
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_streak_round_once(
+        &self,
+        event_id: Uuid,
+        round_number: u32,
+        settled_at: OffsetDateTime,
+        readings: Vec<Reading>,
+        pick_results: Vec<(Uuid, StreakPickOutcome, u64)>,
+        standings: Vec<StreakStanding>,
+        scores: Vec<EntryScore>,
+    ) -> Result<bool, WriteError> {
+        self.events
+            .settle_streak_round(
+                conn,
+                event_id,
+                round_number,
+                settled_at,
+                &readings,
+                &pick_results,
+                &standings,
+                &scores,
+            )
+            .await
     }
 
     /// Lines of each of `event_ids` that has them, in target and metric order.

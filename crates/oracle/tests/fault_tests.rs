@@ -286,6 +286,7 @@ fn sample_event(start: OffsetDateTime) -> CreateEvent {
         unlisted: false,
         scoring_rules: None,
         lines_from_event: None,
+        streak: None,
     }
 }
 

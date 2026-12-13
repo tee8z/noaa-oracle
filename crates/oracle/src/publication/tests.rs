@@ -244,7 +244,10 @@ fn records_that_do_not_verify_are_refused() {
 
     // Oversized untrusted statement strings return Statement error without panicking.
     let mut huge_stmt = with_stmt.clone();
-    let Terms::Observation(ref mut terms) = huge_stmt.statement.as_mut().unwrap().statement.terms;
+    let Terms::Observation(ref mut terms) = huge_stmt.statement.as_mut().unwrap().statement.terms
+    else {
+        panic!("expected observation terms");
+    };
     terms.source = "x".repeat(70_000);
     assert_eq!(huge_stmt.verify(), Err(RecordError::Statement));
 }
