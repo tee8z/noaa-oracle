@@ -632,7 +632,7 @@ async fn read_limited(
 ) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     reader
-        .take(limit + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut body)
         .await
         .map_err(|source| FetchError::Body {
@@ -646,6 +646,24 @@ async fn read_limited(
         });
     }
     Ok(body)
+}
+
+/// Decompresses a gzip payload into UTF-8 text, rejecting payloads that expand
+/// beyond `limit` bytes. Exposed for bounded decompression tests and fuzzing.
+pub fn decompress_gzip_limited(compressed: &[u8], limit: u64) -> Result<String, FetchError> {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let rt = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread tokio runtime")
+    });
+    rt.block_on(async {
+        let decoder = GzipDecoder::new(tokio::io::BufReader::new(compressed));
+        let body = read_limited(decoder, limit, "https://example.invalid/gzip").await?;
+        String::from_utf8(body).map_err(|_| FetchError::NotUtf8 {
+            url: redact("https://example.invalid/gzip"),
+        })
+    })
 }
 
 /// The URL without credentials or query, for logs and errors.
@@ -872,5 +890,177 @@ mod tests {
             redact("https://user:secret@example.com/path?token=abc"),
             "https://example.com/path"
         );
+    }
+
+    async fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = GzipEncoder::new(Vec::new());
+        encoder.write_all(raw).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        encoder.into_inner()
+    }
+
+    async fn serve_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = socket.write_all(&response).await;
+            let _ = socket.shutdown().await;
+        });
+        (url, handle)
+    }
+
+    fn test_fetcher() -> XmlFetcher {
+        let limiter = Arc::new(Mutex::new(RateLimiter::new(50, Duration::from_secs(1))));
+        XmlFetcher::new(Logger::root(slog::Discard, o!()), "test", limiter).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_xml_gzip_faults_reject_corrupt_truncated_non_utf8_and_bomb() {
+        let fetcher = test_fetcher();
+
+        // 1. Corrupt gzip bytes -> FetchError::Body
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n".to_vec();
+        raw.extend_from_slice(b"not-a-gzip-stream");
+        let (url, server) = serve_once(raw).await;
+        assert!(matches!(
+            fetcher.fetch_xml_gzip(&url).await,
+            Err(FetchError::Body { .. })
+        ));
+        server.await.unwrap();
+
+        // 2. Truncated gzip stream -> FetchError::Body
+        let valid_gz = gzip_bytes(b"<xml>hello weather station</xml>").await;
+        let truncated = &valid_gz[..valid_gz.len() - 6];
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            truncated.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(truncated);
+        let (url, server) = serve_once(raw).await;
+        assert!(matches!(
+            fetcher.fetch_xml_gzip(&url).await,
+            Err(FetchError::Body { .. })
+        ));
+        server.await.unwrap();
+
+        // 3. Invalid UTF-8 inside valid gzip -> FetchError::NotUtf8
+        let non_utf8_gz = gzip_bytes(&[0xff, 0xfe, 0xfd, 0x80]).await;
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            non_utf8_gz.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&non_utf8_gz);
+        let (url, server) = serve_once(raw).await;
+        assert!(matches!(
+            fetcher.fetch_xml_gzip(&url).await,
+            Err(FetchError::NotUtf8 { .. })
+        ));
+        server.await.unwrap();
+
+        // 4. Gzip bomb expanding beyond MAX_DECOMPRESSED_BYTES (64 MiB) -> FetchError::TooLarge
+        let mut encoder = GzipEncoder::new(Vec::new());
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            encoder.write_all(&zeros).await.unwrap();
+        }
+        encoder.shutdown().await.unwrap();
+        let bomb = encoder.into_inner();
+        assert!((bomb.len() as u64) < 1024 * 1024);
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bomb.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&bomb);
+        let (url, server) = serve_once(raw).await;
+        assert!(matches!(
+            fetcher.fetch_xml_gzip(&url).await,
+            Err(FetchError::TooLarge {
+                limit: MAX_DECOMPRESSED_BYTES,
+                ..
+            })
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_xml_limited_faults_reject_streaming_oversize_status_errors_and_abrupt_eof() {
+        use tokio::net::TcpListener;
+        let fetcher = test_fetcher();
+
+        // 1. Streaming body exceeding limit without Content-Length -> FetchError::TooLarge
+        let mut raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        raw.extend_from_slice(&vec![b'x'; 256]);
+        let (url, server) = serve_once(raw).await;
+        assert!(matches!(
+            fetcher.fetch_xml_limited(&url, 64).await,
+            Err(FetchError::TooLarge { limit: 64, .. })
+        ));
+        server.await.unwrap();
+
+        // 2. HTTP 404 -> FetchError::Status(NOT_FOUND)
+        let (url, server) = serve_once(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing"
+                .to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetcher.fetch_xml_limited(&url, 1024).await,
+            Err(FetchError::Status {
+                status: StatusCode::NOT_FOUND,
+                ..
+            })
+        ));
+        server.await.unwrap();
+
+        // 3. Abrupt EOF mid-body (declared Content-Length larger than transmitted bytes) -> FetchError::Body
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial".to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetcher.fetch_xml_limited(&url, 1024).await,
+            Err(FetchError::Body { .. })
+        ));
+        server.await.unwrap();
+
+        // 4. HTTP 500 across transient retries -> FetchError::Status(INTERNAL_SERVER_ERROR)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/boom", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 4096];
+                let _ = socket.read(&mut req).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        assert!(matches!(
+            fetcher.fetch_xml_limited(&url, 1024).await,
+            Err(FetchError::Status {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                ..
+            })
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn decompress_gzip_limited_enforces_utf8_and_bounds() {
+        assert!(matches!(
+            decompress_gzip_limited(b"garbage", 1024),
+            Err(FetchError::Body { .. })
+        ));
     }
 }

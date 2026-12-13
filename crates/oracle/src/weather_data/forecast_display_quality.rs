@@ -157,3 +157,15 @@ pub(super) fn decode(batches: &[RecordBatch]) -> Result<ForecastQuality, Error> 
     }
     Ok(quality)
 }
+
+/// Pure display-quality native-period JSON decoder harness for fuzzing.
+pub(super) fn fuzz_native_period(json: &str) {
+    for metric in [
+        "min_temp",
+        "max_temp",
+        "relative_humidity_min",
+        "relative_humidity_max",
+    ] {
+        let _ = native_period(Some(json.to_owned()), metric);
+    }
+}

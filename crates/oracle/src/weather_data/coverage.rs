@@ -230,6 +230,20 @@ fn covers(
     covered_start && through >= end
 }
 
+/// Pure KV receipt verification harness for fuzzing.
+pub(super) fn fuzz_receipt(json: &str) {
+    let requirement = Requirement {
+        start: time::macros::datetime!(2026-01-17 00:00 UTC),
+        end: time::macros::datetime!(2026-01-17 06:00 UTC),
+        collected_after: time::macros::datetime!(2026-01-17 06:15 UTC),
+        stations: vec!["KPWM".into()],
+        groups: super::quality_groups(&[]),
+        metrics: vec![],
+        decisive: vec![],
+    };
+    let _ = requirement.verify_receipts(&[json.to_owned()]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +409,40 @@ mod tests {
         early[1]["completed_at"] = json!("2026-01-17T06:16:00Z");
         early.push(defect);
         assert!(requirement().verify_receipts(&[receipt(early)]).is_err());
+    }
+
+    #[test]
+    fn missing_corrupt_kv_metadata_and_truncated_parquet_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = super::super::open_connection().unwrap();
+
+        let no_kv = dir.path().join("no_kv.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KPWM' AS station_id) TO '{}' (FORMAT PARQUET)",
+            no_kv.display()
+        ))
+        .unwrap();
+        assert!(matches!(
+            requirement().verify(&conn, &[no_kv.to_string_lossy().into_owned()]),
+            Err(Error::ObservationCoverage { .. })
+        ));
+
+        let corrupt_kv = dir.path().join("corrupt_kv.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KPWM' AS station_id) TO '{}' (FORMAT PARQUET, KV_METADATA {{observation_coverage: '{{not-valid-json'}})",
+            corrupt_kv.display()
+        ))
+        .unwrap();
+        assert!(matches!(
+            requirement().verify(&conn, &[corrupt_kv.to_string_lossy().into_owned()]),
+            Err(Error::ObservationCoverage { .. })
+        ));
+
+        let truncated = dir.path().join("truncated.parquet");
+        std::fs::write(&truncated, b"PAR1truncated_bytes").unwrap();
+        assert!(matches!(
+            requirement().verify(&conn, &[truncated.to_string_lossy().into_owned()]),
+            Err(Error::Query(_))
+        ));
     }
 }

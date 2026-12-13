@@ -116,22 +116,7 @@ impl Signed {
             .headers()
             .get(AUTHORIZATION)
             .ok_or(AuthError::Missing)?;
-        if header.len() > MAX_HEADER_BYTES {
-            return Err(AuthError::Malformed);
-        }
-        let encoded = header
-            .to_str()
-            .ok()
-            .and_then(|value| value.strip_prefix("Nostr "))
-            .ok_or(AuthError::Malformed)?;
-        let event: Event = BASE64
-            .decode(encoded)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or(AuthError::Malformed)?;
-        if event.kind != Kind::HttpAuth || !event.content.is_empty() {
-            return Err(AuthError::Malformed);
-        }
+        let event = decode_nip98_event(header.as_bytes())?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let created_at = i64::try_from(event.created_at.as_secs()).unwrap_or(i64::MAX);
         if now.abs_diff(created_at) > MAX_EVENT_AGE.as_secs() {
@@ -229,6 +214,49 @@ impl FromRequest<Arc<AppState>> for SignedUploader {
 
 fn http_method(method: &Method) -> Result<HttpMethod, AuthError> {
     HttpMethod::from_str(method.as_str()).map_err(|_| AuthError::Mismatch)
+}
+
+/// Decodes a NIP-98 `Authorization` header (`Nostr <base64(event)>`) and
+/// checks its kind and empty content.
+pub fn decode_nip98_event(header: &[u8]) -> Result<Event, AuthError> {
+    if header.len() > MAX_HEADER_BYTES {
+        return Err(AuthError::Malformed);
+    }
+    let encoded = std::str::from_utf8(header)
+        .ok()
+        .and_then(|value| value.strip_prefix("Nostr "))
+        .ok_or(AuthError::Malformed)?;
+    let event: Event = BASE64
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or(AuthError::Malformed)?;
+    if event.kind != Kind::HttpAuth || !event.content.is_empty() {
+        return Err(AuthError::Malformed);
+    }
+    Ok(event)
+}
+
+/// Fuzzing harness for NIP-98 header, method, `HttpData` tag, and signature verification.
+pub fn fuzz_nip98_auth(data: &[u8]) {
+    if let Ok(event) = decode_nip98_event(data) {
+        let _ = HttpData::try_from(event.tags.clone().to_vec());
+        let _ = event.verify();
+    }
+    if data.len() <= MAX_HEADER_BYTES {
+        let wrapped = format!("Nostr {}", BASE64.encode(data));
+        if let Ok(event) = decode_nip98_event(wrapped.as_bytes()) {
+            let _ = HttpData::try_from(event.tags.clone().to_vec());
+            let _ = event.verify();
+        }
+    }
+    if let Ok(event) = serde_json::from_slice::<Event>(data) {
+        let _ = HttpData::try_from(event.tags.clone().to_vec());
+        let _ = event.verify();
+    }
+    if let Ok(method) = Method::from_bytes(data) {
+        let _ = http_method(&method);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

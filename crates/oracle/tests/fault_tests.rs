@@ -6,15 +6,27 @@
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use nostr::key::Keys;
 use oracle::Database;
+use oracle::events::{AddEventEntry, CreateEvent, ValueOptions, WeatherChoices};
 use oracle::file_access::{FileAccess, FileData, FileParams};
+use oracle::oracle::{Clock, Error as OracleError, Oracle};
 use oracle::publication::PublishingKey;
 use oracle::signing::SigningKey;
+use oracle::sources::{
+    Metric, ObservationWindow, OutcomeSource, ParRule, Reading, SourceError, SourceId, Sources,
+};
 use tempfile::TempDir;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, macros::datetime};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 #[test]
 fn signing_and_publishing_keys_publish_atomically_and_fail_closed_on_faults() {
@@ -174,4 +186,328 @@ async fn unreadable_dated_weather_directory_fails_closed() {
         result.is_err(),
         "unreadable dated directory must fail closed with IO error instead of returning empty"
     );
+}
+
+const TEST_METRICS: &[Metric] = &[Metric {
+    id: "temp_high",
+    par: ParRule::Exact,
+    calibrated: false,
+}];
+
+struct FaultSource {
+    fail_reads: AtomicBool,
+    calls: AtomicUsize,
+    cancel_on_first_settlement: Mutex<Option<CancellationToken>>,
+}
+
+impl FaultSource {
+    fn new(fail_reads: bool) -> Arc<Self> {
+        Arc::new(Self {
+            fail_reads: AtomicBool::new(fail_reads),
+            calls: AtomicUsize::new(0),
+            cancel_on_first_settlement: Mutex::new(None),
+        })
+    }
+
+    fn cancel_after_first_settlement(&self, token: CancellationToken) {
+        *self.cancel_on_first_settlement.lock().unwrap() = Some(token);
+    }
+}
+
+#[async_trait]
+impl OutcomeSource for FaultSource {
+    fn id(&self) -> SourceId {
+        SourceId::new("noaa_weather")
+    }
+
+    fn metrics(&self) -> &'static [Metric] {
+        TEST_METRICS
+    }
+
+    fn validate_target(&self, _target: &str) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn readings(
+        &self,
+        _window: ObservationWindow,
+        targets: &[String],
+    ) -> Result<Vec<Reading>, SourceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(SourceError::Unavailable(Box::new(std::io::Error::other(
+                "injected source fault",
+            ))));
+        }
+        Ok(targets
+            .iter()
+            .map(|target| Reading {
+                target: target.clone(),
+                metric: "temp_high".into(),
+                baseline: Some(70.0),
+                observed: Some(75.0),
+            })
+            .collect())
+    }
+
+    async fn settlement_readings(
+        &self,
+        window: ObservationWindow,
+        targets: &[String],
+        _required_collected_after: OffsetDateTime,
+        _metrics: &[String],
+    ) -> Result<Vec<Reading>, SourceError> {
+        if let Some(token) = self.cancel_on_first_settlement.lock().unwrap().take() {
+            token.cancel();
+        }
+        self.readings(window, targets).await
+    }
+}
+
+fn adjustable_clock(initial: OffsetDateTime) -> (Arc<Mutex<OffsetDateTime>>, Clock) {
+    let shared = Arc::new(Mutex::new(initial));
+    let reader = Arc::clone(&shared);
+    let clock: Clock = Arc::new(move || *reader.lock().unwrap());
+    (shared, clock)
+}
+
+fn sample_event(start: OffsetDateTime) -> CreateEvent {
+    CreateEvent {
+        id: Uuid::now_v7(),
+        signing_date: start + time::Duration::hours(26),
+        start_observation_date: start,
+        end_observation_date: start + time::Duration::hours(24),
+        source: None,
+        locations: vec!["KORD".into()],
+        number_of_values_per_entry: 1,
+        total_allowed_entries: 2,
+        number_of_places_win: 1,
+        scoring_fields: Some(vec!["temp_high".into()]),
+        unlisted: false,
+        scoring_rules: None,
+        lines_from_event: None,
+    }
+}
+
+fn sample_entries(event_id: Uuid) -> Vec<AddEventEntry> {
+    [ValueOptions::Over, ValueOptions::Under]
+        .into_iter()
+        .map(|choice| AddEventEntry {
+            id: Uuid::now_v7(),
+            event_id,
+            picks: vec![],
+            expected_observations: vec![WeatherChoices {
+                stations: "KORD".into(),
+                temp_high: Some(choice),
+                ..Default::default()
+            }],
+            captain: None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn oracle_new_rejects_key_mismatch() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = Database::open(dir.path()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+    let source = FaultSource::new(false);
+    let sources = Sources::new(source, []);
+    let (_, clock) = adjustable_clock(datetime!(2030-06-01 00:00 UTC));
+
+    let key_a = dir.path().join("oracle_a.pem");
+    let key_b = dir.path().join("oracle_b.pem");
+    let _first = Oracle::new(db.clone(), sources.clone(), &key_a, clock.clone())
+        .await
+        .expect("first oracle should lock database to key_a");
+
+    let mismatch = Oracle::new(db.clone(), sources, &key_b, clock).await;
+    assert!(
+        matches!(mismatch, Err(OracleError::KeyMismatch { .. })),
+        "opening database with a different signing key must fail closed"
+    );
+
+    db.stop_readiness();
+    shutdown.cancel();
+    writer_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn repeat_etl_data_after_attestation_is_idempotent() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = Database::open(dir.path()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+    let start = datetime!(2030-06-01 00:00 UTC);
+    let (now, clock) = adjustable_clock(start - time::Duration::hours(2));
+    let source = FaultSource::new(false);
+    let oracle = Oracle::new(
+        db.clone(),
+        Sources::new(source.clone(), []),
+        &dir.path().join("oracle.pem"),
+        clock,
+    )
+    .await
+    .unwrap();
+
+    let coordinator = Keys::generate().public_key();
+    let created = oracle
+        .create_event(coordinator, sample_event(start))
+        .await
+        .unwrap();
+    oracle
+        .add_event_entries(coordinator, created.id, sample_entries(created.id))
+        .await
+        .unwrap();
+
+    *now.lock().unwrap() = created.signing_date + time::Duration::minutes(1);
+    let first = oracle.etl_data(1).await.unwrap();
+    assert_eq!(first.attested, 1);
+    assert_eq!(first.failed, 0);
+
+    let attested = oracle.get_event(created.id).await.unwrap();
+    assert!(attested.attestation.is_some());
+    let calls_after_first = source.calls.load(Ordering::SeqCst);
+
+    let second = oracle.etl_data(2).await.unwrap();
+    assert_eq!(second.attested, 0);
+    assert_eq!(second.refreshed, 0);
+    assert_eq!(second.failed, 0);
+    assert_eq!(
+        source.calls.load(Ordering::SeqCst),
+        calls_after_first,
+        "attested event must not be re-read on subsequent ETL passes"
+    );
+    let reloaded = oracle.get_event(created.id).await.unwrap();
+    assert_eq!(reloaded.attestation, attested.attestation);
+
+    db.stop_readiness();
+    shutdown.cancel();
+    writer_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn etl_data_until_respects_cancellation_token() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = Database::open(dir.path()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+    let start = datetime!(2030-06-01 00:00 UTC);
+    let (now, clock) = adjustable_clock(start - time::Duration::hours(2));
+    let source = FaultSource::new(false);
+    let oracle = Oracle::new(
+        db.clone(),
+        Sources::new(source.clone(), []),
+        &dir.path().join("oracle.pem"),
+        clock,
+    )
+    .await
+    .unwrap();
+
+    let coordinator = Keys::generate().public_key();
+    let ev1 = oracle
+        .create_event(coordinator, sample_event(start))
+        .await
+        .unwrap();
+    let ev2 = oracle
+        .create_event(coordinator, sample_event(start))
+        .await
+        .unwrap();
+    oracle
+        .add_event_entries(coordinator, ev1.id, sample_entries(ev1.id))
+        .await
+        .unwrap();
+    oracle
+        .add_event_entries(coordinator, ev2.id, sample_entries(ev2.id))
+        .await
+        .unwrap();
+
+    *now.lock().unwrap() = ev1.signing_date + time::Duration::minutes(1);
+
+    // Pre-cancelled token exits before touching any event.
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let skipped = oracle.etl_data_until(1, &pre_cancelled).await.unwrap();
+    assert_eq!(skipped.attested, 0);
+    assert_eq!(skipped.refreshed, 0);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+
+    // Mid-pass cancellation stops after the first event and leaves the second for the next pass.
+    let mid_stop = CancellationToken::new();
+    source.cancel_after_first_settlement(mid_stop.clone());
+    let partial = oracle.etl_data_until(2, &mid_stop).await.unwrap();
+    assert_eq!(partial.attested, 1);
+
+    let remainder = oracle.etl_data(3).await.unwrap();
+    assert_eq!(remainder.attested, 1);
+    assert!(
+        oracle
+            .get_event(ev1.id)
+            .await
+            .unwrap()
+            .attestation
+            .is_some()
+    );
+    assert!(
+        oracle
+            .get_event(ev2.id)
+            .await
+            .unwrap()
+            .attestation
+            .is_some()
+    );
+
+    db.stop_readiness();
+    shutdown.cancel();
+    writer_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn settle_without_entries_succeeds_even_when_outcome_source_fails() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = Database::open(dir.path()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let writer_handle = tokio::spawn(writer.run(shutdown.clone()));
+
+    let start = datetime!(2030-06-01 00:00 UTC);
+    let (now, clock) = adjustable_clock(start - time::Duration::hours(2));
+    let source = FaultSource::new(true);
+    let oracle = Oracle::new(
+        db.clone(),
+        Sources::new(source, []),
+        &dir.path().join("oracle.pem"),
+        clock,
+    )
+    .await
+    .unwrap();
+
+    let coordinator = Keys::generate().public_key();
+    let created = oracle
+        .create_event(coordinator, sample_event(start))
+        .await
+        .unwrap();
+
+    *now.lock().unwrap() = created.signing_date + time::Duration::minutes(1);
+    let summary = oracle.etl_data(1).await.unwrap();
+    assert_eq!(summary.settled_without_entries, 1);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(summary.attested, 0);
+
+    let settled = oracle.get_event(created.id).await.unwrap();
+    assert!(settled.settled_without_entries_at.is_some());
+    assert!(settled.attestation.is_none());
+
+    // Subsequent pass leaves the closed event alone.
+    let second = oracle.etl_data(2).await.unwrap();
+    assert_eq!(second.settled_without_entries, 0);
+    assert_eq!(second.refreshed, 0);
+    assert_eq!(second.failed, 0);
+
+    db.stop_readiness();
+    shutdown.cancel();
+    writer_handle.await.unwrap().unwrap();
 }

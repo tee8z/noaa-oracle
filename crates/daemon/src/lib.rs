@@ -9,7 +9,7 @@ mod parquet_file;
 pub mod publish;
 mod s3_storage;
 pub mod source;
-mod utils;
+pub mod utils;
 
 pub use coordinates::{
     CityWeather, StationCatalogEvidence, WeatherStation, get_coordinates,
@@ -19,5 +19,5 @@ pub use domains::*;
 pub use s3_storage::S3Storage;
 pub use utils::{
     Cli, ConfigError, Configuration, FetchError, MAX_FORECAST_XML_BYTES, RateLimiter, S3Settings,
-    XmlFetcher, parse_xml, redact, setup_logger,
+    XmlFetcher, decompress_gzip_limited, parse_xml, redact, setup_logger,
 };

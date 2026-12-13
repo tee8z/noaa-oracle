@@ -1021,3 +1021,84 @@ fn wind_series_may_begin_within_an_hour_after_the_event_starts() {
         None
     );
 }
+
+#[test]
+fn corrupt_missing_kv_metadata_and_truncated_parquet_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("2026-01-16");
+    std::fs::create_dir_all(&day).unwrap();
+    let conn = open_connection().unwrap();
+    let valid_doc = document();
+    let hash = valid_doc.sha256.clone();
+
+    let no_kv = day.join("forecasts_2026-01-16T21:00:00Z.parquet");
+    conn.execute_batch(&format!(
+        "COPY (SELECT 'KPWM' AS station_id) TO '{}' (FORMAT PARQUET)",
+        no_kv.display()
+    ))
+    .unwrap();
+    let needed = BTreeSet::from([(source_name(&no_kv.to_string_lossy()), hash.clone())]);
+    let docs = retained_documents(&conn, &[no_kv.to_string_lossy().into_owned()], &needed).unwrap();
+    assert!(
+        docs.is_empty(),
+        "missing noaa_forecast_source KV metadata must not verify"
+    );
+
+    let corrupt_json = day.join("forecasts_2026-01-16T22:00:00Z.parquet");
+    let kv_key = format!("noaa_forecast_source:{hash}");
+    conn.execute_batch(&format!(
+        "COPY (SELECT 'KPWM' AS station_id) TO '{}' (FORMAT PARQUET, KV_METADATA {{'{kv_key}': '{{not-json'}})",
+        corrupt_json.display()
+    ))
+    .unwrap();
+    let needed = BTreeSet::from([(source_name(&corrupt_json.to_string_lossy()), hash.clone())]);
+    let docs = retained_documents(
+        &conn,
+        &[corrupt_json.to_string_lossy().into_owned()],
+        &needed,
+    )
+    .unwrap();
+    assert!(
+        docs.is_empty(),
+        "corrupt noaa_forecast_source JSON must be rejected"
+    );
+
+    let bad_gzip = day.join("forecasts_2026-01-16T23:00:00Z.parquet");
+    let bad_doc = json!({
+        "url": valid_doc.url,
+        "received_at": valid_doc.received_at,
+        "sha256": hash,
+        "encoding": "gzip+base64",
+        "content": base64::engine::general_purpose::STANDARD.encode(b"corrupt-gzip"),
+    })
+    .to_string()
+    .replace('\'', "''");
+    conn.execute_batch(&format!(
+        "COPY (SELECT 'KPWM' AS station_id) TO '{}' (FORMAT PARQUET, KV_METADATA {{'{kv_key}': '{bad_doc}'}})",
+        bad_gzip.display()
+    ))
+    .unwrap();
+    let needed = BTreeSet::from([(source_name(&bad_gzip.to_string_lossy()), hash.clone())]);
+    let docs =
+        retained_documents(&conn, &[bad_gzip.to_string_lossy().into_owned()], &needed).unwrap();
+    assert!(
+        docs.is_empty(),
+        "corrupt gzip in noaa_forecast_source must be rejected"
+    );
+    let sample_row = row(start(), start() + 12 * HOUR, &[("max_temp", Some(70.0))]);
+    let assessed = evaluate_selected(
+        &[&sample_row],
+        &docs,
+        &["KPWM".into()],
+        start(),
+        start() + 24 * HOUR,
+    );
+    assert!(assessed.iter().all(|item| item.value.is_none()));
+
+    let truncated = day.join("forecasts_2026-01-16T23:30:00Z.parquet");
+    std::fs::write(&truncated, b"PAR1truncated").unwrap();
+    assert!(matches!(
+        retained_documents(&conn, &[truncated.to_string_lossy().into_owned()], &needed),
+        Err(Error::Query(_))
+    ));
+}

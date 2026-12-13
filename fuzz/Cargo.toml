@@ -70,3 +70,24 @@ path = "fuzz_targets/config_toml.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "kv_receipts"
+path = "fuzz_targets/kv_receipts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_and_auth"
+path = "fuzz_targets/relay_and_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_http_and_dwml"
+path = "fuzz_targets/daemon_http_and_dwml.rs"
+test = false
+doc = false
+bench = false

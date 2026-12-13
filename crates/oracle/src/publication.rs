@@ -38,7 +38,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub use relay::{Transport, WebSocketTransport};
+pub use relay::{Transport, WebSocketTransport, fuzz_ws_bytes};
 
 use crate::{
     database::{Database, DuePublication},

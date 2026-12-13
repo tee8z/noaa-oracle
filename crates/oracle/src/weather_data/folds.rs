@@ -628,4 +628,51 @@ mod tests {
             vec!["/copies/a", "/copies/b", "/copies/c"]
         );
     }
+
+    #[test]
+    fn fold_all_and_manifest_fail_closed_on_corrupt_sources_and_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let folds = Folds::new(&dir.path().join("derived"));
+
+        // Corrupt copy Parquet file causes fold_all to error cleanly with no leaked manifest or tmp.
+        let file = ParquetFileName::parse("forecasts_2026-10-08T01:00:00Z.parquet").unwrap();
+        let corrupt_copy = dir.path().join("corrupt_copy.parquet");
+        fs::write(&corrupt_copy, b"PAR1truncated_fold_source").unwrap();
+        let res = folds.fold_all(&[(file.clone(), corrupt_copy.to_string_lossy().into_owned())]);
+        assert!(matches!(res, Err(Error::Query(_))), "got {res:?}");
+        assert!(folds.manifest(Span::day(&file)).is_none());
+        assert!(folds.manifest(Span::quarter(&file)).is_none());
+        if let Ok(entries) = fs::read_dir(&folds.root) {
+            for entry in entries {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.ends_with(".tmp") && !name.ends_with(".json"),
+                    "unexpected leftover artifact after failed fold: {name}"
+                );
+            }
+        }
+
+        // Corrupt manifest JSON and path-traversal manifest targets are ignored safely in plan().
+        fs::create_dir_all(&folds.root).unwrap();
+        let day = Span::day(&file);
+        fs::write(folds.manifest_path(day), b"{corrupt json").unwrap();
+        assert!(folds.manifest(day).is_none());
+
+        let evil = Manifest {
+            file: "../escape.parquet".into(),
+            sources: vec![Source {
+                name: file.to_string(),
+                first_issue: None,
+                last_issue: None,
+            }],
+        };
+        fs::write(folds.manifest_path(day), serde_json::to_vec(&evil).unwrap()).unwrap();
+        assert!(folds.manifest(day).is_none());
+
+        let t0 = time::macros::datetime!(2026-10-08 00:00 UTC);
+        let t1 = time::macros::datetime!(2026-10-08 23:59 UTC);
+        let plan = folds.plan(vec![file.to_string()], (t0, t1));
+        assert!(plan.folds.is_empty());
+        assert_eq!(plan.files, vec![file.to_string()]);
+    }
 }

@@ -346,6 +346,26 @@ impl Evidence {
     }
 }
 
+/// Pure KV precipitation receipt decoder harness for fuzzing.
+pub(super) fn fuzz_receipt(json: &str) {
+    if let Ok(evidence) = Evidence::decode(&[json.to_owned()]) {
+        let requirement = coverage::Requirement {
+            start: time::macros::datetime!(2026-09-27 05:00 UTC),
+            end: time::macros::datetime!(2026-09-27 06:00 UTC),
+            stations: vec!["KNYC".into()],
+            collected_after: time::macros::datetime!(2026-09-27 06:30 UTC),
+            groups: super::quality_groups(&[]),
+            metrics: vec![],
+            decisive: vec![],
+        };
+        let _ = evidence.total("KNYC", &requirement);
+        let _ = evidence.recent_stations(
+            &["KNYC".into()],
+            time::macros::datetime!(2026-09-27 07:00 UTC),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,5 +583,44 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].rain_amt, Some(0.21));
         assert_eq!(rows[0].temp_high, Some(15.0));
+    }
+
+    #[test]
+    fn corrupt_kv_metadata_and_truncated_parquet_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = super::super::open_connection().unwrap();
+
+        let corrupt_kv = dir.path().join("corrupt_shef_kv.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KNYC' AS station_id) TO '{}' (FORMAT PARQUET, KV_METADATA {{precipitation_observations: '{{bad-json'}})",
+            corrupt_kv.display()
+        ))
+        .unwrap();
+        assert!(matches!(
+            Evidence::read(&conn, &[corrupt_kv.to_string_lossy().into_owned()]),
+            Err(Error::QualityUnavailable)
+        ));
+
+        let mut inverted = fixture();
+        inverted["requested_at"] = json!("2026-09-27T08:00:00Z");
+        inverted["completed_at"] = json!("2026-09-27T07:00:00Z");
+        assert!(matches!(
+            Evidence::decode(&[inverted.to_string()]),
+            Err(Error::QualityUnavailable)
+        ));
+
+        let mut future = fixture();
+        future["completed_at"] = json!("2099-01-01T00:00:00Z");
+        assert!(matches!(
+            Evidence::decode(&[future.to_string()]),
+            Err(Error::QualityUnavailable)
+        ));
+
+        let truncated = dir.path().join("truncated_shef.parquet");
+        std::fs::write(&truncated, b"PAR1truncated").unwrap();
+        assert!(matches!(
+            Evidence::read(&conn, &[truncated.to_string_lossy().into_owned()]),
+            Err(Error::Query(_))
+        ));
     }
 }
