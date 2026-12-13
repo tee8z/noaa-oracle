@@ -40,6 +40,8 @@ use crate::{
 
 /// History older than the lookback is kept this much longer, then pruned.
 const PRUNE_AFTER_LOOKBACK: Duration = Duration::days(7);
+/// How far back `GET /oracle/lines/history` reads.
+pub const RECENT_HISTORY: Duration = Duration::days(30);
 
 /// Where Par sits on the miss `observed - baseline`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -181,10 +183,11 @@ impl Line {
 }
 
 /// One past window's forecast and observation for a target and metric.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LinePair {
     pub target: String,
     pub metric: String,
+    #[serde(with = "time::serde::rfc3339")]
     pub window_start: OffsetDateTime,
     pub baseline: f64,
     pub observed: f64,

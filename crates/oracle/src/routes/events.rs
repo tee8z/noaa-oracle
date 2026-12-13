@@ -22,8 +22,8 @@ use crate::{
         AddEventEntries, CreateEvent, EntryRejection, Event, EventFilter, EventSummary,
         WeatherEntry,
     },
-    lines::Line,
-    oracle::Error,
+    lines::{Line, LinePair},
+    oracle::{Error, Oracle},
     sources::{Metric, ObservationWindow},
 };
 
@@ -128,7 +128,7 @@ pub async fn list_sources(State(state): State<Arc<AppState>>) -> Json<Vec<Source
     )
 }
 
-/// Which current lines to show.
+/// Which lines to show.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 pub struct LinesQuery {
     /// Comma separated targets, at most 50
@@ -161,61 +161,18 @@ pub async fn current_lines(
     State(state): State<Arc<AppState>>,
     Query(query): Query<LinesQuery>,
 ) -> Response {
-    let sources = state.oracle.sources();
-    let source = match &query.source {
-        Some(id) => match sources.get(id) {
-            Some(source) => source,
-            None => return bad_request(format!("unknown source {id:?}")),
-        },
-        None => sources.default_source(),
-    };
-    let list = |values: &str| -> Vec<String> {
-        values
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let targets = list(&query.targets);
-    if targets.is_empty() || targets.len() > MAX_LOCATIONS {
-        return bad_request(format!("targets must list 1 to {MAX_LOCATIONS} targets"));
-    }
-    if let Some(error) = targets
-        .iter()
-        .find_map(|target| source.validate_target(target).err())
-    {
-        return bad_request(error.to_string());
-    }
-    let metrics = match &query.metrics {
-        Some(metrics) => list(metrics),
-        None => source
-            .default_metrics()
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    };
-    if let Some(metric) = metrics.iter().find(|metric| {
-        !source
-            .metric(metric)
-            .is_some_and(|metric| metric.calibrated)
-    }) {
-        return bad_request(format!(
-            "{metric:?} is not a metric of this source with lines"
-        ));
-    }
-    let hours = query.window_hours.unwrap_or(24);
-    if !(1..=24 * 14).contains(&hours) {
-        return bad_request("window_hours must be between 1 and 336".into());
-    }
-    let start = state.oracle.now();
-    let window = ObservationWindow {
-        start,
-        end: start + Duration::hours(hours),
+    let request = match LinesRequest::new(&state.oracle, &query) {
+        Ok(request) => request,
+        Err(error) => return bad_request(error),
     };
     match state
         .oracle
-        .current_lines(source.id().as_str(), window, &targets, &metrics)
+        .current_lines(
+            request.source,
+            request.window,
+            &request.targets,
+            &request.metrics,
+        )
         .await
     {
         Ok(Ok(lines)) => Json(CurrentLines {
@@ -229,6 +186,107 @@ pub async fn current_lines(
         })
         .into_response(),
         Err(error) => error.into_response(),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/oracle/lines/history",
+    params(LinesQuery),
+    responses(
+        (status = OK, description = "The forecast and observation of each window in the last 30 days that lines are fitted on, oldest first per target and metric. A window without both is left out", body = Vec<LinePair>),
+        (status = BAD_REQUEST, description = "Unknown source, target, or metric, or a metric without lines", body = ErrorBody),
+    ))]
+pub async fn line_history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LinesQuery>,
+) -> Response {
+    let request = match LinesRequest::new(&state.oracle, &query) {
+        Ok(request) => request,
+        Err(error) => return bad_request(error),
+    };
+    match state
+        .oracle
+        .line_history(
+            request.source,
+            request.window,
+            &request.targets,
+            &request.metrics,
+        )
+        .await
+    {
+        Ok(pairs) => Json(pairs).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// A checked [`LinesQuery`].
+struct LinesRequest<'a> {
+    source: &'a str,
+    targets: Vec<String>,
+    metrics: Vec<String>,
+    /// From now, for the length asked for.
+    window: ObservationWindow,
+}
+
+impl<'a> LinesRequest<'a> {
+    fn new(oracle: &'a Oracle, query: &LinesQuery) -> Result<Self, String> {
+        let sources = oracle.sources();
+        let source = match &query.source {
+            Some(id) => sources
+                .get(id)
+                .ok_or_else(|| format!("unknown source {id:?}"))?,
+            None => sources.default_source(),
+        };
+        let list = |values: &str| -> Vec<String> {
+            values
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let targets = list(&query.targets);
+        if targets.is_empty() || targets.len() > MAX_LOCATIONS {
+            return Err(format!("targets must list 1 to {MAX_LOCATIONS} targets"));
+        }
+        if let Some(error) = targets
+            .iter()
+            .find_map(|target| source.validate_target(target).err())
+        {
+            return Err(error.to_string());
+        }
+        let metrics = match &query.metrics {
+            Some(metrics) => list(metrics),
+            None => source
+                .default_metrics()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        };
+        if let Some(metric) = metrics.iter().find(|metric| {
+            !source
+                .metric(metric)
+                .is_some_and(|metric| metric.calibrated)
+        }) {
+            return Err(format!(
+                "{metric:?} is not a metric of this source with lines"
+            ));
+        }
+        let hours = query.window_hours.unwrap_or(24);
+        if !(1..=24 * 14).contains(&hours) {
+            return Err("window_hours must be between 1 and 336".into());
+        }
+        let start = oracle.now();
+        Ok(Self {
+            source: source.id().as_str(),
+            targets,
+            metrics,
+            window: ObservationWindow {
+                start,
+                end: start + Duration::hours(hours),
+            },
+        })
     }
 }
 

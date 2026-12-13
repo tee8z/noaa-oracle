@@ -29,7 +29,8 @@ use crate::{
         add_event_entries, create_event, current_lines, daily_observations, dashboard_handler,
         download, event_detail_handler, events_handler, files, forecast_handler, forecasts,
         get_event, get_event_entry, get_npub, get_pubkey, get_stations, health, healthy,
-        list_events, list_sources, observations, raw_data_handler, ready, station_handler,
+        line_history, list_events, list_sources, observations, raw_data_handler, ready,
+        station_handler,
         ui::{docs_router, policy::content_security_policy},
         update_data, upload, warm_caches, weather_handler,
     },
@@ -1082,6 +1083,7 @@ impl AppState {
         crate::routes::events::get_pubkey,
         crate::routes::events::list_sources,
         crate::routes::events::current_lines,
+        crate::routes::events::line_history,
         crate::routes::events::list_events,
         crate::routes::events::create_event,
         crate::routes::events::get_event,
@@ -1108,6 +1110,7 @@ impl AppState {
                 crate::routes::events::CurrentLines,
                 crate::lines::Line,
                 crate::lines::LineLevel,
+                crate::lines::LinePair,
                 crate::scoring::ScoringRules,
                 crate::scoring::Pick,
                 crate::sources::Reading,
@@ -1347,6 +1350,7 @@ fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool)
         .route("/oracle/pubkey", get(get_pubkey))
         .route("/oracle/sources", get(list_sources))
         .route("/oracle/lines", get(current_lines))
+        .route("/oracle/lines/history", get(line_history))
         .route("/oracle/update", post(update_data))
         .route("/oracle/events", get(list_events))
         .route("/oracle/events", post(create_event))

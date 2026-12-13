@@ -638,6 +638,21 @@ impl Database {
             .await
     }
 
+    /// Pairs of `targets` and `metrics` from `hours` windows starting at or
+    /// after `since`, each target and metric's oldest first.
+    pub async fn target_line_pairs(
+        &self,
+        source: &str,
+        hours: i64,
+        targets: &[String],
+        metrics: &[String],
+        since: OffsetDateTime,
+    ) -> Result<Vec<LinePair>, sqlx::Error> {
+        self.lines
+            .target_line_pairs(self.db.readers(), source, hours, targets, metrics, since)
+            .await
+    }
+
     /// When the stored fit for `hours` windows was made, if there is one.
     pub async fn line_fitted_at(
         &self,

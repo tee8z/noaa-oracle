@@ -6,6 +6,7 @@ mod discovery;
 mod events;
 mod helpers;
 mod lifecycle;
+mod line_history;
 mod lines_from_event;
 mod metrics;
 mod perf;

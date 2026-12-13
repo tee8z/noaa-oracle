@@ -24,7 +24,7 @@ use crate::{
         EventRecord, EventRejection, EventStatus, EventSummary, NewEvent, SettlementBlock,
         WeatherEntry, validate_entries,
     },
-    lines::{self, Line, LinePass, LineSettings},
+    lines::{self, Line, LinePair, LinePass, LineSettings},
     publication::{Publication, Stage},
     scoring::{self, NotUuidV7, PickRule, Scored, ScoringRules},
     signing::{AttestError, KeyError, SigningKey},
@@ -460,6 +460,26 @@ impl Oracle {
         metrics: &[String],
     ) -> Result<Result<Vec<Line>, Vec<String>>, Error> {
         Ok(lines::current(&self.db, &self.lines, source, window, targets, metrics).await?)
+    }
+
+    /// The forecast and observation of each past window that lines on `source`
+    /// are fitted on, over the last [`lines::RECENT_HISTORY`]. Uses the fitted
+    /// length nearest `window`.
+    pub async fn line_history(
+        &self,
+        source: &str,
+        window: ObservationWindow,
+        targets: &[String],
+        metrics: &[String],
+    ) -> Result<Vec<LinePair>, Error> {
+        let Some(hours) = self.lines.window_hours_for(window.end - window.start) else {
+            return Ok(vec![]);
+        };
+        let since = lines::utc_midnight(self.now()) - lines::RECENT_HISTORY;
+        Ok(self
+            .db
+            .target_line_pairs(source, hours, targets, metrics, since)
+            .await?)
     }
 
     /// The lines `earlier` froze that `new_event`, created with
