@@ -226,6 +226,8 @@ only. Each line carries its history: how many windows, how many fell Over,
 Par, and Under it, the first and last window, and when it was fitted.
 `GET /oracle/lines?targets=KORD,KSAW&metrics=temp_high` shows the lines an
 event created now would copy, and any target and metric without one.
+`GET /oracle/lines/history`, with the same parameters, lists the forecast and
+observation of each window in the last 30 days that the lines are fitted on.
 
 Lines refit about twice a day, so events created hours apart would copy
 different lines. A coordinator that splits one competition into several

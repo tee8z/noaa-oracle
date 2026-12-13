@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use time::OffsetDateTime;
 
 use super::events::{line_from_row, timestamp};
@@ -11,6 +11,20 @@ use crate::lines::{Line, LinePair};
 
 #[derive(Clone, Default)]
 pub(super) struct LineStore;
+
+fn json(values: &[String]) -> String {
+    serde_json::to_string(values).expect("strings serialize")
+}
+
+fn pair_from_row(row: &SqliteRow) -> Result<LinePair, sqlx::Error> {
+    Ok(LinePair {
+        target: row.try_get("target")?,
+        metric: row.try_get("metric")?,
+        window_start: timestamp(row.try_get("window_start")?, "window_start")?,
+        baseline: row.try_get("baseline")?,
+        observed: row.try_get("observed")?,
+    })
+}
 
 impl LineStore {
     /// Windows of `hours` starting at or after `since` that the line pass
@@ -118,17 +132,36 @@ impl LineStore {
         .bind(since.unix_timestamp())
         .fetch_all(pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(LinePair {
-                    target: row.try_get("target")?,
-                    metric: row.try_get("metric")?,
-                    window_start: timestamp(row.try_get("window_start")?, "window_start")?,
-                    baseline: row.try_get("baseline")?,
-                    observed: row.try_get("observed")?,
-                })
-            })
-            .collect()
+        rows.iter().map(pair_from_row).collect()
+    }
+
+    /// Pairs of `targets` and `metrics` from `hours` windows starting at or
+    /// after `since`, each target and metric's oldest first.
+    pub(super) async fn target_line_pairs(
+        &self,
+        pool: &SqlitePool,
+        source: &str,
+        hours: i64,
+        targets: &[String],
+        metrics: &[String],
+        since: OffsetDateTime,
+    ) -> Result<Vec<LinePair>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT metric, target, window_start, baseline, observed FROM line_pairs
+             WHERE source = ? AND window_hours = ?
+               AND metric IN (SELECT value FROM json_each(?))
+               AND target IN (SELECT value FROM json_each(?))
+               AND window_start >= ?
+             ORDER BY target, metric, window_start",
+        )
+        .bind(source)
+        .bind(hours)
+        .bind(json(metrics))
+        .bind(json(targets))
+        .bind(since.unix_timestamp())
+        .fetch_all(pool)
+        .await?;
+        rows.iter().map(pair_from_row).collect()
     }
 
     /// When the stored fit for `hours` windows was made, if there is one.
@@ -199,7 +232,6 @@ impl LineStore {
         targets: &[String],
         metrics: &[String],
     ) -> Result<Vec<Line>, sqlx::Error> {
-        let json = |values: &[String]| serde_json::to_string(values).expect("strings serialize");
         let rows = sqlx::query(
             "SELECT target, metric, lower, upper,
                     CASE target WHEN '' THEN 'pooled' ELSE 'station' END AS level,
