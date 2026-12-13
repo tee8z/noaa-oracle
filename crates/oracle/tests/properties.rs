@@ -2,11 +2,14 @@
 //! parquet filename validation, and statement/attestation cryptography.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 use oracle::calendar::Calendar;
 use oracle::events::ValueOptions;
 use oracle::file_access::{FileKind, ParquetFileName};
 use oracle::lines::{self, Band};
+use oracle::request_context::{Cidr, log_value};
 use oracle::scoring::{
     self, LINE_POINTS, OVER_OR_UNDER_POINTS, PAR_POINTS, SHOWDOWN_BASE_TENTHS,
     SHOWDOWN_CAPTAIN_MULTIPLIER, SHOWDOWN_MAX_BONUS_TENTHS, Scored,
@@ -14,7 +17,9 @@ use oracle::scoring::{
 use oracle::signing::SigningKey;
 use oracle::sources::{ParRule, Reading};
 use oracle::statement::{LineTerms, ObservationTerms, Outcomes, RankingOutcomes, Statement, Terms};
+use oracle::telemetry::{parse_batch, scrub};
 use proptest::prelude::*;
+use serde_json::json;
 use time::{Date, Month, OffsetDateTime};
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -504,5 +509,202 @@ proptest! {
         // Different key must reject the nonce.
         let other_key = SigningKey::load_or_create(&tmp.path().join("other.pem")).unwrap();
         prop_assert!(other_key.attest(event_id, &nonce, &announced, chosen).is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // Cidr parsing and containment across IPv4, IPv6, and IPv4-mapped IPv6
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn cidr_ipv4_prefix_and_mapped_v6_invariants(
+        net_octets in any::<[u8; 4]>(),
+        ip_octets in any::<[u8; 4]>(),
+        prefix in 0u8..=32u8,
+        bad_prefix in 33u8..=255u8,
+    ) {
+        let net = Ipv4Addr::from(net_octets);
+        let ip = Ipv4Addr::from(ip_octets);
+        let cidr = Cidr::from_str(&format!("{net}/{prefix}")).expect("valid IPv4 CIDR");
+
+        prop_assert!(cidr.contains(IpAddr::V4(net)));
+        prop_assert_eq!(
+            cidr.contains(IpAddr::V4(ip)),
+            cidr.contains(IpAddr::V6(ip.to_ipv6_mapped())),
+            "IPv4-mapped IPv6 address must match identically to IPv4"
+        );
+
+        let expected = if prefix == 0 {
+            true
+        } else {
+            let mask = u32::MAX << (32 - u32::from(prefix));
+            (u32::from(net) & mask) == (u32::from(ip) & mask)
+        };
+        prop_assert_eq!(cidr.contains(IpAddr::V4(ip)), expected);
+
+        if prefix == 0 {
+            prop_assert!(cidr.contains(IpAddr::V4(ip)));
+            // Non-mapped IPv6 never matches an IPv4 CIDR.
+            prop_assert!(!cidr.contains(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))));
+        }
+        if prefix == 32 {
+            prop_assert_eq!(cidr.contains(IpAddr::V4(ip)), ip == net);
+            let bare = Cidr::from_str(&net.to_string()).unwrap();
+            prop_assert_eq!(bare, cidr);
+        }
+
+        let bad = format!("{net}/{bad_prefix}");
+        prop_assert!(Cidr::from_str(&bad).is_err());
+    }
+
+    #[test]
+    fn cidr_ipv6_prefix_invariants(
+        net_segs in any::<[u16; 8]>(),
+        ip_segs in any::<[u16; 8]>(),
+        prefix in 0u8..=128u8,
+        bad_prefix in 129u8..=255u8,
+    ) {
+        // Ensure pure IPv6 addresses (not ::ffff:a.b.c.d mapped IPv4).
+        let mut net_segs = net_segs;
+        let mut ip_segs = ip_segs;
+        net_segs[0] = 0x2000 | (net_segs[0] & 0x0fff);
+        ip_segs[0] = 0x2000 | (ip_segs[0] & 0x0fff);
+        let net = Ipv6Addr::from(net_segs);
+        let ip = Ipv6Addr::from(ip_segs);
+
+        let cidr = Cidr::from_str(&format!("{net}/{prefix}")).expect("valid IPv6 CIDR");
+        prop_assert!(cidr.contains(IpAddr::V6(net)));
+
+        let expected = if prefix == 0 {
+            true
+        } else {
+            let mask = u128::MAX << (128 - u32::from(prefix));
+            (u128::from(net) & mask) == (u128::from(ip) & mask)
+        };
+        prop_assert_eq!(cidr.contains(IpAddr::V6(ip)), expected);
+
+        if prefix == 0 {
+            prop_assert!(cidr.contains(IpAddr::V6(ip)));
+            prop_assert!(!cidr.contains(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        }
+        if prefix == 128 {
+            prop_assert_eq!(cidr.contains(IpAddr::V6(ip)), ip == net);
+            let bare = Cidr::from_str(&net.to_string()).unwrap();
+            prop_assert_eq!(bare, cidr);
+        }
+
+        let bad = format!("{net}/{bad_prefix}");
+        prop_assert!(Cidr::from_str(&bad).is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // Telemetry scrubbing, log_value sanitization, and parse_batch bounds
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn telemetry_scrub_is_idempotent_and_redacts_secrets(
+        input in ".*",
+        prefix in "[a-zA-Z0-9 _-]{0,16}",
+        suffix in "[a-zA-Z0-9 _-]{0,16}",
+        marker in prop_oneof![
+            Just("nsec1"),
+            Just("NSEC1"),
+            Just("npub1"),
+            Just("lnbc"),
+            Just("lntb"),
+            Just("lntbs"),
+            Just("lnurl"),
+            Just("xprv"),
+            Just("tprv"),
+        ],
+        hex40 in "[0-9a-fA-F]{40,48}",
+        local in "[a-z0-9._%+-]{1,10}",
+        domain in "[a-z0-9-]{1,10}\\.[a-z]{2,4}",
+    ) {
+        let once = scrub(&input);
+        prop_assert_eq!(scrub(&once), once, "scrub must be idempotent");
+
+        prop_assert_eq!(scrub(&format!("{prefix}{marker}{suffix}")), "[redacted]");
+        prop_assert_eq!(scrub(&format!("{prefix}{hex40}{suffix}")), "[redacted]");
+        prop_assert_eq!(scrub(&format!("{prefix}{local}@{domain}{suffix}")), "[redacted]");
+    }
+
+    #[test]
+    fn request_context_log_value_strips_controls_and_is_bounded(
+        input in ".*",
+    ) {
+        let out = log_value(&input);
+        prop_assert!(!out.chars().any(char::is_control), "log_value must strip all control chars");
+        prop_assert!(!out.contains('\n') && !out.contains('\r') && !out.contains('\0'));
+
+        let char_count = out.chars().count();
+        if out.starts_with('"') && out.ends_with('"') && char_count >= 2 {
+            prop_assert!(char_count <= 2 + 2 * 200);
+        } else {
+            prop_assert!(char_count <= 200);
+            prop_assert!(!out.is_empty());
+            prop_assert!(!out.contains([' ', '"', '=']));
+        }
+    }
+
+    #[test]
+    fn telemetry_parse_batch_enforces_event_and_string_bounds(
+        sid in "[A-Za-z0-9_-]{16,32}",
+        total_events in 0usize..=80usize,
+        raw_text in ".{0,260}",
+        inject_secret in any::<bool>(),
+    ) {
+        let text_value = if inject_secret {
+            format!("prefix nsec1secretvalue {raw_text}\r\n")
+        } else {
+            format!("{raw_text}\r\n\x07")
+        };
+        let events: Vec<serde_json::Value> = (0..total_events)
+            .map(|i| {
+                if i % 3 == 0 {
+                    json!({
+                        "ev": "click",
+                        "page": "/events/123?secret=1#frag\n",
+                        "text": text_value,
+                        "el": text_value,
+                    })
+                } else if i % 3 == 1 {
+                    json!({
+                        "ev": "mark",
+                        "page": "/home",
+                        "name": text_value,
+                    })
+                } else {
+                    json!({
+                        "ev": "unknown_event_type",
+                        "page": "/ignored",
+                    })
+                }
+            })
+            .collect();
+        let body = serde_json::to_vec(&json!({
+            "sid": sid,
+            "events": events,
+        }))
+        .unwrap();
+
+        let batch = parse_batch(&body).expect("well-formed batch must parse");
+        prop_assert!(batch.events.len() <= 50, "batch events must be capped at 50");
+        prop_assert_eq!(batch.events.len() + batch.skipped, total_events);
+
+        for ev in &batch.events {
+            prop_assert!(!ev.page.chars().any(char::is_control));
+            prop_assert!(ev.page.chars().count() <= 200);
+            prop_assert!(!ev.page.contains('?') && !ev.page.contains('#'));
+            for (name, val) in &ev.fields {
+                prop_assert!(!val.chars().any(char::is_control));
+                prop_assert!(val.chars().count() <= 200);
+                if ev.ev == "click" && *name == "text" {
+                    prop_assert!(val.chars().count() <= 40);
+                }
+                if inject_secret {
+                    prop_assert_eq!(val.as_str(), "[redacted]");
+                }
+            }
+        }
     }
 }

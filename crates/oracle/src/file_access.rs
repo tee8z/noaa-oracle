@@ -149,7 +149,10 @@ impl FileData for FileAccess {
         let file_path = self.build_file_path(file);
         let file = tokio::fs::File::open(&file_path)
             .await
-            .map_err(|e| Error::NotFound(format!("{}: {}", file_path, e)))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Error::NotFound(format!("{}: {}", file_path, e)),
+                _ => Error::Io(format!("cannot open {}: {}", file_path, e)),
+            })?;
         let stream = ReaderStream::new(file);
         Ok(Body::from_stream(stream))
     }
@@ -544,5 +547,95 @@ mod tests {
             .grab_file_names(bounds("2026-01-21T00:00:00Z", "2026-01-22T23:59:59Z"))
             .await;
         assert!(matches!(result, Err(Error::Io(_))));
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_dated_dir_chmod_000_fails_closed_as_io() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let access = FileAccess::new(directory.path().to_string_lossy().into_owned());
+        let good = directory.path().join("2026-01-21");
+        let blocked = directory.path().join("2026-01-22");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(good.join("observations_2026-01-21T10:00:00Z.parquet"), b"").unwrap();
+        std::fs::write(
+            blocked.join("observations_2026-01-22T10:00:00Z.parquet"),
+            b"",
+        )
+        .unwrap();
+
+        let _restore = RestoreMode {
+            path: blocked.clone(),
+            mode: 0o755,
+        };
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Skip permission assertion only when running as root (which bypasses mode 000).
+        if std::fs::read_dir(&blocked).is_ok() {
+            return;
+        }
+
+        let result = access
+            .grab_file_names(bounds("2026-01-21T00:00:00Z", "2026-01-22T23:59:59Z"))
+            .await;
+        assert!(
+            matches!(result, Err(Error::Io(_))),
+            "unreadable dated dir must fail closed as Error::Io, got {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_file_distinguishes_missing_from_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let access = FileAccess::new(directory.path().to_string_lossy().into_owned());
+        let missing = ParquetFileName::parse("observations_2026-01-21T10:00:00Z.parquet").unwrap();
+        assert!(matches!(
+            access.download_file(&missing).await,
+            Err(Error::NotFound(_))
+        ));
+
+        let day = directory.path().join("2026-01-21");
+        std::fs::create_dir(&day).unwrap();
+        let blocked_name =
+            ParquetFileName::parse("observations_2026-01-21T11:00:00Z.parquet").unwrap();
+        let blocked_path = std::path::PathBuf::from(access.build_file_path(&blocked_name));
+        std::fs::write(&blocked_path, b"PAR1").unwrap();
+
+        assert!(access.download_file(&blocked_name).await.is_ok());
+
+        let _restore = RestoreMode {
+            path: blocked_path.clone(),
+            mode: 0o644,
+        };
+        std::fs::set_permissions(&blocked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&blocked_path).is_ok() {
+            return;
+        }
+
+        let result = access.download_file(&blocked_name).await;
+        assert!(
+            matches!(result, Err(Error::Io(_))),
+            "unreadable parquet file must fail with Error::Io, not Error::NotFound"
+        );
     }
 }

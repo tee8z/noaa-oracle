@@ -55,6 +55,26 @@ pub use eligibility::{
 pub use folds::Folds;
 pub use forecast_display_quality::{ForecastQuality, ForecastRangeIssue};
 
+/// Fuzzing harness for `observation_coverage` Parquet KV receipt decoding.
+pub fn fuzz_coverage_receipt(json: &str) {
+    coverage::fuzz_receipt(json);
+}
+
+/// Fuzzing harness for `precipitation_observations` (SHEF) Parquet KV receipt decoding.
+pub fn fuzz_shef_receipt(json: &str) {
+    shef::fuzz_receipt(json);
+}
+
+/// Fuzzing harness for `noaa_forecast_source:*` and native forecast row decoding.
+pub fn fuzz_forecast_quality(json: &str) {
+    forecast_quality::fuzz_source_and_row(json);
+}
+
+/// Fuzzing harness for display-quality native period JSON decoding.
+pub fn fuzz_forecast_display_quality(json: &str) {
+    forecast_display_quality::fuzz_native_period(json);
+}
+
 /// METAR present weather (`wx_string`) to `rain`, `snow`, or `ice`. Each
 /// token is an optional intensity (`+`/`-`), an optional `VC`, then
 /// two-letter groups: `-SN`, `+SHSN`, `-RASN`, `BLSN`, `-FZRA`, `PL`. Ice
@@ -5952,5 +5972,71 @@ mod tests {
             sql_string_list(&["a".into(), "it's".into()]),
             "'a', 'it''s'"
         );
+    }
+
+    #[tokio::test]
+    async fn truncated_parquet_file_in_archive_fails_queries_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("2026-01-17");
+        std::fs::create_dir_all(&day).unwrap();
+        let conn = open_connection().unwrap();
+
+        // One valid observations parquet and one truncated/corrupt observations parquet.
+        let valid_obs = day.join("observations_2026-01-17T01:00:00Z.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KORD' AS station_id, '2026-01-17T00:51:00Z' AS generated_at,
+                          10.0::DOUBLE AS temperature_value, 'celsius' AS temperature_unit_code)
+             TO '{}' (FORMAT PARQUET)",
+            valid_obs.display()
+        ))
+        .unwrap();
+        std::fs::write(
+            day.join("observations_2026-01-17T02:00:00Z.parquet"),
+            b"PAR1truncated_observation_bytes",
+        )
+        .unwrap();
+
+        // One truncated/corrupt forecast parquet.
+        std::fs::write(
+            day.join("forecasts_2026-01-17T02:00:00Z.parquet"),
+            b"PAR1truncated_forecast_bytes",
+        )
+        .unwrap();
+
+        let access = access(&dir);
+        let obs_req = ObservationRequest {
+            start: Some(time::macros::datetime!(2026-01-17 00:00 UTC)),
+            end: Some(time::macros::datetime!(2026-01-17 06:00 UTC)),
+            station_ids: "KORD".into(),
+            temperature_unit: TemperatureUnit::Fahrenheit,
+        };
+        assert!(matches!(
+            access.observation_data(&obs_req, vec!["KORD".into()]).await,
+            Err(Error::Query(_))
+        ));
+        assert!(matches!(
+            access
+                .settlement_observations(
+                    &obs_req,
+                    vec!["KORD".into()],
+                    time::macros::datetime!(2026-01-17 06:15 UTC),
+                    &[],
+                )
+                .await,
+            Err(Error::Query(_))
+        ));
+
+        let fc_req = ForecastRequest {
+            start: Some(time::macros::datetime!(2026-01-17 00:00 UTC)),
+            end: Some(time::macros::datetime!(2026-01-18 00:00 UTC)),
+            generated_start: Some(time::macros::datetime!(2026-01-16 00:00 UTC)),
+            generated_end: Some(time::macros::datetime!(2026-01-17 12:00 UTC)),
+            station_ids: "KORD".into(),
+            temperature_unit: TemperatureUnit::Fahrenheit,
+        };
+        assert!(matches!(
+            access.forecasts_data(&fc_req, vec!["KORD".into()]).await,
+            Err(Error::Query(_))
+        ));
     }
 }

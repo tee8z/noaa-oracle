@@ -2,7 +2,7 @@
 
 use dlctix::musig2::secp256k1::{Keypair, Secp256k1, SecretKey};
 use libfuzzer_sys::fuzz_target;
-use oracle::publication::parse_event;
+use oracle::publication::{Record, parse_event};
 use oracle::statement::SignedStatement;
 use oracle::{AddEventEntries, CreateEvent};
 
@@ -16,7 +16,12 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = serde_json::from_slice::<CreateEvent>(data);
     let _ = serde_json::from_slice::<AddEventEntries>(data);
-    if let Ok(event) = serde_json::from_slice::<nostr::event::Event>(data) {
-        let _ = parse_event(&event);
+    if let Ok(event) = serde_json::from_slice::<nostr::event::Event>(data)
+        && let Ok(record) = parse_event(&event)
+    {
+        let _ = record.verify();
+    }
+    if let Ok(record) = serde_json::from_slice::<Record>(data) {
+        let _ = record.verify();
     }
 });

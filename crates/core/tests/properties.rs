@@ -137,4 +137,118 @@ proptest! {
         );
         prop_assert!(shef::parse(&line, issued).is_err());
     }
+
+    #[test]
+    fn catalog_aliases_filters_us_only_dedups_and_orders_deterministically(
+        entries in prop::collection::vec(
+            (
+                "[A-Z][A-Z0-9]{2,4}",
+                prop_oneof![
+                    Just(None),
+                    "[A-Z0-9]{3}".prop_map(Some),
+                    "[a-z]{3}".prop_map(Some),
+                    Just(Some(String::new())),
+                    Just(Some("A-1".to_string())),
+                ],
+                prop_oneof![Just(Some("US")), Just(Some("CA")), Just(Some("MX")), Just(None)],
+            ),
+            0..25,
+        ),
+    ) {
+        let render = |list: &[(String, Option<String>, Option<&'static str>)]| -> String {
+            let mut xml = format!(
+                "<response><data_source name=\"stations\"/><errors/><warnings/><data num_results=\"{}\">",
+                list.len()
+            );
+            for (station_id, iata, country) in list {
+                xml.push_str("<Station><station_id>");
+                xml.push_str(station_id);
+                xml.push_str("</station_id>");
+                if let Some(iata) = iata {
+                    xml.push_str("<iata_id>");
+                    xml.push_str(iata);
+                    xml.push_str("</iata_id>");
+                }
+                if let Some(country) = country {
+                    xml.push_str("<country>");
+                    xml.push_str(country);
+                    xml.push_str("</country>");
+                }
+                xml.push_str("</Station>");
+            }
+            xml.push_str("</data></response>");
+            xml
+        };
+
+        let xml = render(&entries);
+        let aliases = shef::catalog_aliases(&xml).expect("valid catalog must parse");
+
+        // Permutation and duplication invariance.
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        prop_assert_eq!(&aliases, &shef::catalog_aliases(&render(&reversed)).unwrap());
+
+        let mut doubled = entries.clone();
+        doubled.extend(entries.clone());
+        prop_assert_eq!(&aliases, &shef::catalog_aliases(&render(&doubled)).unwrap());
+
+        // Every returned alias key is non-empty uppercase ASCII alphanumeric; values are sorted & unique.
+        for (alias, stations) in &aliases {
+            prop_assert!(!alias.is_empty());
+            prop_assert!(alias.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+            prop_assert!(!stations.is_empty());
+            for pair in stations.windows(2) {
+                prop_assert!(pair[0] < pair[1], "stations must be strictly sorted and deduplicated");
+            }
+        }
+
+        // Exact US-only membership and rejection of lowercase/invalid aliases.
+        let us_stations: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter(|(_, _, country)| *country == Some("US"))
+            .map(|(id, _, _)| id.as_str())
+            .collect();
+        for stations in aliases.values() {
+            for station in stations {
+                prop_assert!(
+                    us_stations.contains(station.as_str()),
+                    "non-US station {station} leaked into catalog_aliases"
+                );
+            }
+        }
+        for (station_id, iata, country) in &entries {
+            if *country == Some("US") {
+                prop_assert!(
+                    aliases
+                        .get(station_id)
+                        .is_some_and(|list| list.contains(station_id))
+                );
+                if let Some(iata) = iata {
+                    let valid = !iata.is_empty()
+                        && iata
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                    if valid {
+                        prop_assert!(aliases.get(iata).is_some_and(|list| list.contains(station_id)));
+                    } else {
+                        prop_assert!(!aliases.contains_key(iata));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_aliases_errors_cleanly_on_malformed_or_mismatched_xml(
+        garbage in "[^<]{0,64}",
+        wrong_count in 1usize..=10usize,
+    ) {
+        prop_assert!(shef::catalog_aliases(&garbage).is_err());
+        let mismatched = format!(
+            "<response><data_source name=\"stations\"/><errors/><warnings/><data num_results=\"{wrong_count}\"></data></response>"
+        );
+        prop_assert!(shef::catalog_aliases(&mismatched).is_err());
+        let with_error = "<response><data_source name=\"stations\"/><errors>boom</errors><warnings/><data num_results=\"0\"></data></response>";
+        prop_assert!(shef::catalog_aliases(with_error).is_err());
+    }
 }

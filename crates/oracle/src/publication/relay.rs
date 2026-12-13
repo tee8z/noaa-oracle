@@ -184,20 +184,7 @@ impl WebSocket {
         stream.write_all(request.as_bytes()).await.map_err(io)?;
         stream.flush().await.map_err(io)?;
         let (head, pending) = read_head(&mut stream).await?;
-        let mut lines = head.split("\r\n");
-        let status = lines.next().unwrap_or_default();
-        if status.split_whitespace().nth(1) != Some("101") {
-            return Err(format!("relay refused the websocket upgrade: {status}"));
-        }
-        let accept = lines.find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("sec-websocket-accept")
-                .then(|| value.trim().to_owned())
-        });
-        if accept.as_deref() != Some(accept_key(&key).as_str()) {
-            return Err("relay answered the upgrade with a wrong accept key".to_owned());
-        }
+        check_upgrade_head(&head, &key)?;
         Ok(Self {
             stream,
             pending,
@@ -376,6 +363,104 @@ fn accept_key(key: &str) -> String {
         .chain_update(WEBSOCKET_GUID.as_bytes())
         .finalize();
     general_purpose::STANDARD.encode(digest)
+}
+
+fn check_upgrade_head(head: &str, key: &str) -> Result<(), String> {
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    if status.split_whitespace().nth(1) != Some("101") {
+        return Err(format!("relay refused the websocket upgrade: {status}"));
+    }
+    let accept = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("sec-websocket-accept")
+            .then(|| value.trim().to_owned())
+    });
+    if accept.as_deref() != Some(accept_key(key).as_str()) {
+        return Err("relay answered the upgrade with a wrong accept key".to_owned());
+    }
+    Ok(())
+}
+
+struct FuzzSocket {
+    reader: std::io::Cursor<Vec<u8>>,
+}
+
+impl FuzzSocket {
+    fn new(data: &[u8]) -> Self {
+        Self {
+            reader: std::io::Cursor::new(data.to_vec()),
+        }
+    }
+}
+
+impl AsyncRead for FuzzSocket {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FuzzSocket {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Fuzzing harness for relay HTTP upgrade head and WebSocket frame parsing.
+pub fn fuzz_ws_bytes(data: &[u8]) {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let rt = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread tokio runtime")
+    });
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = accept_key(text);
+        let _ = check_upgrade_head(text, "dGhlIHNhbXBsZSBub25jZQ==");
+    }
+    rt.block_on(async {
+        let mut slice = data;
+        if let Ok((head, _pending)) = read_head(&mut slice).await {
+            let _ = check_upgrade_head(&head, "dGhlIHNhbXBsZSBub25jZQ==");
+        }
+        let mut ws = WebSocket {
+            stream: Box::new(FuzzSocket::new(data)),
+            pending: Vec::new(),
+            masked: true,
+        };
+        let _ = ws.receive().await;
+        let mut ws = WebSocket {
+            stream: Box::new(FuzzSocket::new(data)),
+            pending: Vec::new(),
+            masked: true,
+        };
+        let _ = ws
+            .accepted("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .await;
+    });
 }
 
 #[cfg(test)]

@@ -234,4 +234,66 @@ mod tests {
             date!(2026 - 09 - 05)
         );
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        thread_local! {
+            static DUCKDB: duckdb::Connection = duckdb::Connection::open_in_memory().unwrap();
+        }
+
+        fn calendar_strategy() -> impl Strategy<Value = Calendar> {
+            prop_oneof![
+                Just(Calendar::Utc),
+                Just(Calendar::from_zone_name("America/New_York").unwrap()),
+                Just(Calendar::from_zone_name("America/Los_Angeles").unwrap()),
+                Just(Calendar::from_zone_name("Europe/London").unwrap()),
+                Just(Calendar::from_zone_name("America/Santiago").unwrap()),
+                Just(Calendar::from_zone_name("Australia/Lord_Howe").unwrap()),
+                Just(Calendar::from_zone_name("Pacific/Chatham").unwrap()),
+            ]
+        }
+
+        fn anchor_strategy() -> impl Strategy<Value = OffsetDateTime> {
+            prop_oneof![
+                // Explicit DST transition weeks across northern & southern hemispheres.
+                Just(datetime!(2026-03-07 00:00 UTC)),
+                Just(datetime!(2026-03-28 00:00 UTC)),
+                Just(datetime!(2026-04-04 00:00 UTC)),
+                Just(datetime!(2026-09-05 00:00 UTC)),
+                Just(datetime!(2026-10-03 00:00 UTC)),
+                Just(datetime!(2026-10-24 00:00 UTC)),
+                Just(datetime!(2026-10-31 00:00 UTC)),
+                (1_704_067_200i64..=1_861_920_000i64)
+                    .prop_map(|ts| OffsetDateTime::from_unix_timestamp(ts).unwrap()),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn day_sql_evaluated_in_duckdb_matches_date_of_across_dst(
+                cal in calendar_strategy(),
+                from in anchor_strategy(),
+                span_days in 1i64..=14i64,
+                offset_frac in 0u32..=10_000u32,
+            ) {
+                let to = from + Duration::days(span_days);
+                let total_secs = span_days * 86_400;
+                let offset_secs = (total_secs * i64::from(offset_frac)) / 10_000;
+                let instant = from + Duration::seconds(offset_secs);
+
+                let expr = cal.day_sql("ts", from, to);
+                let query = format!(
+                    "SELECT {expr} FROM (SELECT to_timestamp({}) AS ts)",
+                    instant.unix_timestamp()
+                );
+                let actual: String = DUCKDB.with(|conn| {
+                    conn.query_row(&query, [], |row| row.get(0)).unwrap()
+                });
+                let expected = format!("{} 00:00:00", iso_date(cal.date_of(instant)));
+                prop_assert_eq!(actual, expected);
+            }
+        }
+    }
 }

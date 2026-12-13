@@ -289,4 +289,67 @@ mod tests {
             .unwrap();
         assert!(idle < Duration::from_secs(60));
     }
+
+    #[test]
+    fn copy_handles_corrupt_source_bad_timestamps_and_mismatched_types_without_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let derived = DerivedForecasts::new(&dir.path().join("derived"));
+        let conn = open_connection().unwrap();
+
+        // 1. Truncated/corrupt Parquet source fails with Error::Query and leaves no artifacts.
+        let corrupt_file =
+            ParquetFileName::parse("forecasts_2026-09-27T01:00:00Z.parquet").unwrap();
+        let corrupt_src = dir.path().join("forecasts_2026-09-27T01:00:00Z.parquet");
+        fs::write(&corrupt_src, b"PAR1truncated_corrupt").unwrap();
+        let res = derived.copy(&corrupt_file, &corrupt_src.to_string_lossy());
+        assert!(matches!(res, Err(Error::Query(_))), "got {res:?}");
+        assert!(derived.existing(&corrupt_file).is_none());
+        assert!(derived.missing(&corrupt_file));
+
+        // 2. Mismatched column type (wind_speed DOUBLE instead of BIGINT) is refused cleanly.
+        let bad_type_file =
+            ParquetFileName::parse("forecasts_2026-09-27T02:00:00Z.parquet").unwrap();
+        let bad_type_src = dir.path().join("forecasts_2026-09-27T02:00:00Z.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KDEN' AS station_id, '2026-09-27T00:00:00Z' AS begin_time,
+                          '2026-09-27T12:00:00Z' AS end_time, '2026-09-27T00:00:00Z' AS generated_at,
+                          12.5::DOUBLE AS wind_speed)
+             TO '{}' (FORMAT PARQUET)",
+            bad_type_src.display()
+        ))
+        .unwrap();
+        let res = derived
+            .copy(&bad_type_file, &bad_type_src.to_string_lossy())
+            .unwrap();
+        assert_eq!(res, Copied::Refused);
+        assert!(derived.existing(&bad_type_file).is_none());
+        assert!(!derived.missing(&bad_type_file));
+
+        // 3. Unparseable timestamp fails COPY, cleans up temporary file, and writes refusal marker.
+        let bad_ts_file = ParquetFileName::parse("forecasts_2026-09-27T03:00:00Z.parquet").unwrap();
+        let bad_ts_src = dir.path().join("forecasts_2026-09-27T03:00:00Z.parquet");
+        conn.execute_batch(&format!(
+            "COPY (SELECT 'KDEN' AS station_id, 'not-a-timestamp' AS begin_time,
+                          '2026-09-27T12:00:00Z' AS end_time, '2026-09-27T00:00:00Z' AS generated_at)
+             TO '{}' (FORMAT PARQUET)",
+            bad_ts_src.display()
+        ))
+        .unwrap();
+        let res = derived
+            .copy(&bad_ts_file, &bad_ts_src.to_string_lossy())
+            .unwrap();
+        assert_eq!(res, Copied::Refused);
+        assert!(derived.existing(&bad_ts_file).is_none());
+        assert!(!derived.missing(&bad_ts_file));
+
+        // No temporary .tmp files remain after failed or refused copies.
+        let day_dir = derived.day_directory(&bad_ts_file);
+        for entry in fs::read_dir(&day_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "partial temporary file leaked: {name}"
+            );
+        }
+    }
 }

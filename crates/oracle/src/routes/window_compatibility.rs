@@ -396,3 +396,168 @@ async fn assess(state: &AppState, key: PlanKey) -> Result<WindowCompatibility, A
         notice: "Forecast compatibility is provisional. Native boundaries do not guarantee future measurements. Settlement must verify the announced window, station coverage, reporting cadence, and every enabled metric again.".into(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn station_id_strategy() -> impl Strategy<Value = String> {
+        "[A-Z][A-Z0-9]{3}"
+    }
+
+    fn metric_strategy() -> impl Strategy<Value = &'static str> {
+        prop_oneof![
+            Just(TEMP_HIGH),
+            Just(TEMP_LOW),
+            Just(WIND_SPEED),
+            Just(WIND_DIRECTION),
+            Just(RAIN_AMT),
+            Just(SNOW_AMT),
+            Just(HUMIDITY),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn checked_accepts_valid_bounded_requests_and_preserves_order(
+            start_ts in 1_704_067_200i64..=1_861_920_000i64,
+            duration_secs in 1i64..=(7 * 86_400),
+            stations in prop::collection::btree_set(station_id_strategy(), 1..=MAX_STATIONS),
+            metrics_opt in prop::option::of(prop::collection::btree_set(metric_strategy(), 1..=METRICS.len())),
+        ) {
+            let start = OffsetDateTime::from_unix_timestamp(start_ts).unwrap();
+            let end = start + Duration::seconds(duration_secs);
+            let expected_stations: Vec<String> = stations.into_iter().collect();
+            let expected_metrics: Vec<String> = match &metrics_opt {
+                Some(set) => set.iter().map(|m| (*m).to_owned()).collect(),
+                None => vec!["temp_high".into(), "temp_low".into(), "wind_speed".into()],
+            };
+            let req = WindowCompatibilityRequest {
+                start,
+                end,
+                station_ids: expected_stations.join(", "),
+                metrics: metrics_opt.map(|set| set.into_iter().collect::<Vec<_>>().join(" , ")),
+            };
+
+            let (got_stations, got_metrics) = req.checked().expect("valid request must pass checked()");
+            prop_assert_eq!(got_stations, expected_stations);
+            prop_assert_eq!(got_metrics, expected_metrics);
+        }
+
+        #[test]
+        fn checked_rejects_invalid_windows_stations_and_metrics(
+            start_ts in 1_704_067_200i64..=1_861_920_000i64,
+            bad_duration in prop_oneof![-86_400i64..=0i64, (7i64 * 86_400 + 1)..=(30i64 * 86_400)],
+            station in station_id_strategy(),
+            metric in metric_strategy(),
+        ) {
+            let start = OffsetDateTime::from_unix_timestamp(start_ts).unwrap();
+            let good_end = start + Duration::hours(24);
+
+            // Invalid window (start >= end or > 7 days).
+            let bad_window = WindowCompatibilityRequest {
+                start,
+                end: start + Duration::seconds(bad_duration),
+                station_ids: station.clone(),
+                metrics: None,
+            };
+            prop_assert!(matches!(bad_window.checked(), Err(AppError::InvalidRequest(_))));
+
+            // Duplicate station.
+            let dup_station = WindowCompatibilityRequest {
+                start,
+                end: good_end,
+                station_ids: format!("{station},{station}"),
+                metrics: None,
+            };
+            prop_assert!(matches!(dup_station.checked(), Err(AppError::InvalidRequest(_))));
+
+            // Too many stations (> MAX_STATIONS).
+            let too_many: Vec<String> = (0..=MAX_STATIONS).map(|i| format!("K{i:03}")).collect();
+            let over_cap = WindowCompatibilityRequest {
+                start,
+                end: good_end,
+                station_ids: too_many.join(","),
+                metrics: None,
+            };
+            prop_assert!(matches!(over_cap.checked(), Err(AppError::InvalidRequest(_))));
+
+            // Duplicate metric.
+            let dup_metric = WindowCompatibilityRequest {
+                start,
+                end: good_end,
+                station_ids: station.clone(),
+                metrics: Some(format!("{metric},{metric}")),
+            };
+            prop_assert!(matches!(dup_metric.checked(), Err(AppError::InvalidRequest(_))));
+
+            // Unknown metric.
+            let bad_metric = WindowCompatibilityRequest {
+                start,
+                end: good_end,
+                station_ids: station,
+                metrics: Some("unknown_metric".into()),
+            };
+            prop_assert!(matches!(bad_metric.checked(), Err(AppError::InvalidRequest(_))));
+        }
+
+        #[test]
+        fn metric_compatibility_invariants_across_unique_missing_ambiguous_and_non_finite(
+            station in station_id_strategy(),
+            metric in metric_strategy(),
+            value in prop_oneof![
+                Just(None),
+                (-100.0f64..=200.0f64).prop_map(Some),
+                Just(Some(f64::NAN)),
+                Just(Some(f64::INFINITY)),
+                Just(Some(f64::NEG_INFINITY)),
+            ],
+            reason in prop::option::of("[a-z ]{1,30}"),
+            copies in 0usize..=3usize,
+        ) {
+            let interval = ForecastNativeInterval {
+                metric: metric.into(),
+                start: "2026-01-17T00:00:00Z".into(),
+                end: Some("2026-01-17T12:00:00Z".into()),
+            };
+            let rows: Vec<ForecastAssessment> = (0..copies)
+                .map(|_| ForecastAssessment {
+                    station_id: station.clone(),
+                    metric: metric.into(),
+                    value,
+                    reason: reason.clone(),
+                    native_intervals: vec![interval.clone()],
+                })
+                .collect();
+
+            let mc = metric_compatibility(&station, metric, &rows);
+            prop_assert_eq!(mc.station_id, station);
+            prop_assert_eq!(mc.metric, metric);
+            prop_assert_eq!(mc.baseline_available, mc.baseline.is_some());
+            prop_assert_ne!(mc.baseline_available, mc.reason.is_some());
+            if let Some(b) = mc.baseline {
+                prop_assert!(b.is_finite());
+            }
+
+            let expected_unit = match metric {
+                TEMP_HIGH | TEMP_LOW => "fahrenheit",
+                WIND_SPEED => "knots",
+                WIND_DIRECTION => "degrees_true",
+                HUMIDITY => "percent",
+                _ => "inches",
+            };
+            prop_assert_eq!(mc.unit, expected_unit);
+
+            let should_be_available = copies == 1
+                && reason.is_none()
+                && value.is_some_and(f64::is_finite);
+            prop_assert_eq!(mc.baseline_available, should_be_available);
+            if copies != 1 {
+                prop_assert!(mc.native_intervals.is_empty());
+            } else {
+                prop_assert_eq!(mc.native_intervals, vec![interval]);
+            }
+        }
+    }
+}

@@ -791,3 +791,23 @@ fn sum_chain(samples: &[Sample], start: i64, end: i64) -> Check<f64> {
         Err(GAP)
     }
 }
+
+/// Pure KV source document and native forecast row decoder harness for fuzzing.
+pub(super) fn fuzz_source_and_row(json: &str) {
+    if let Ok(document) = serde_json::from_str::<SourceDocument>(json) {
+        let _ = document_valid(&document, &document.sha256);
+    }
+    if let Ok(row) = serde_json::from_str::<Row>(json) {
+        let start = 1_768_608_000_000_000;
+        let end = start + 86_400_000_000;
+        let documents = Documents::new();
+        let selected = select_rows(std::slice::from_ref(&row), start);
+        let _ = evaluate_selected(
+            &selected,
+            &documents,
+            std::slice::from_ref(&row.station_id),
+            start,
+            end,
+        );
+    }
+}
