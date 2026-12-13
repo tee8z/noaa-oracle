@@ -22,7 +22,7 @@
         # One toolchain for rustup and Nix: rust-toolchain.toml selects the
         # channel, profile, and components.
         rustToolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-          extensions = [ "clippy" "rustfmt" "rust-src" "rust-analyzer" ];
+          extensions = [ "clippy" "rustfmt" "rust-src" "rust-analyzer" "llvm-tools-preview" ];
         };
 
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -327,6 +327,7 @@
             pkgs.cargo-machete
             pkgs.cargo-mutants
             pkgs.cargo-nextest
+            pkgs.nodejs_22
             # S3 and backup tools
             moto-env
             pkgs.awscli2
