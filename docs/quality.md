@@ -19,7 +19,7 @@ See the [README](../README.md) for architecture and the
   coordinator contract. Keep field names, optionality, and RFC 3339 dates
   stable; the [contract test](../crates/oracle/tests/api/coordinator_contract.rs)
   posts the coordinator's exact JSON. The outcome order and message
-  encoding in [scoring.rs](../crates/oracle/src/scoring.rs) are part of it;
+  encoding in [scoring.rs](../crates/oracle-weather/src/scoring.rs) are part of it;
   [attestation.md](attestation.md) is the maintained description.
 
 ## Module boundaries
@@ -34,9 +34,10 @@ See the [README](../README.md) for architecture and the
   [events.rs](../crates/oracle/src/events.rs) holds every event and entry
   rule; [oracle.rs](../crates/oracle/src/oracle.rs) orchestrates creation,
   scoring, and attestation; [signing.rs](../crates/oracle/src/signing.rs)
-  owns the key and nonces; [sources/](../crates/oracle/src/sources/) adapts
-  data sources; [weather_data.rs](../crates/oracle/src/weather_data.rs) holds
-  DuckDB queries over parquet files.
+  owns the key and nonces; [sources/](../crates/oracle-weather/src/sources/) adapts
+  data sources; [weather_data.rs](../crates/oracle-weather/src/weather_data.rs) holds
+  DuckDB queries over parquet files; [oracle-web](../crates/oracle-web/src/) owns
+  HTML templates, static asset bundling, and UI routes behind a narrow `WebState` port.
 - Keep items private by default. Re-export from `lib.rs` only what the binary
   and integration tests use.
 

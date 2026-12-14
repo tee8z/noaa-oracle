@@ -35,30 +35,11 @@ escalate_all = [
   "scripts/validate-release-versions.py",
   "migrations/**",
   "crates/oracle/migrations/**",
-  "crates/oracle/vendor/**",
+  "crates/oracle-web/vendor/**",
   "deploy/**",
   "config/**",
   "crates/core/**",
 ]
-
-[scope.virtual.oracle-web]
-crate = "oracle"
-# Only strictly operator-free, non-CSP-boundary UI files belong here:
-# templates/** and the pure UI helpers/cache builder (htmx, local_day, forecast).
-# OperatorView-branching handlers (routes/ui/{dashboard,events,event_detail,
-# fragments,weather}.rs), CSP/nosniff-attaching handlers (routes/ui/{docs,
-# raw_data,policy}.rs), OperatorView marker (routes/ui/mod.rs), Audience/router
-# wiring (routes/mod.rs), auth, signing, attestation, settlement, database, file
-# upload/download, and API routes stay outside this virtual scope so edits to
-# them fail closed to full `oracle` verification.
-paths = [
-  "crates/oracle/src/routes/ui/forecast.rs",
-  "crates/oracle/src/routes/ui/htmx.rs",
-  "crates/oracle/src/routes/ui/local_day.rs",
-  "crates/oracle/src/templates/**",
-]
-nextest_filter = "test(templates::) or test(routes::ui::) or test(ui_fragments::) or test(warming::) or test(startup::lifecycle_tests::) or test(events::unlisted_events_stay) or test(events::event_pages_) or test(events::event_filters_) or test(events::htmx_reloads_) or test(events::the_api_reference_) or test(events::pages_allow_only_) or test(metrics::the_private_router_) or test(lifecycle::an_empty_window_blocks_)"
-crap_scope = "changed-files"
 
 [stages.fmt]
 name = "Formatting"
@@ -92,17 +73,12 @@ paths = [
   "scripts/fuzz/**",
   "crates/core/**",
   "crates/daemon/**",
-  "crates/oracle/Cargo.toml",
-  "crates/oracle/build.rs",
-  "crates/oracle/migrations/**",
-  "crates/oracle/src/*.rs",
-  "crates/oracle/src/database/**",
-  "crates/oracle/src/lines/**",
-  "crates/oracle/src/publication/**",
-  "crates/oracle/src/routes/**",
-  "crates/oracle/src/sources/**",
-  "crates/oracle/src/startup/**",
-  "crates/oracle/src/weather_data/**",
+  "crates/oracle-weather/**",
+  "crates/oracle/**",
+  "crates/oracle-web/Cargo.toml",
+  "crates/oracle-web/build.rs",
+  "crates/oracle-web/src/*.rs",
+  "crates/oracle-web/src/routes/**",
 ]
 always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
@@ -147,17 +123,12 @@ paths = [
   "scripts/fuzz/**",
   "crates/core/**",
   "crates/daemon/**",
-  "crates/oracle/Cargo.toml",
-  "crates/oracle/build.rs",
-  "crates/oracle/migrations/**",
-  "crates/oracle/src/*.rs",
-  "crates/oracle/src/database/**",
-  "crates/oracle/src/lines/**",
-  "crates/oracle/src/publication/**",
-  "crates/oracle/src/routes/**",
-  "crates/oracle/src/sources/**",
-  "crates/oracle/src/startup/**",
-  "crates/oracle/src/weather_data/**",
+  "crates/oracle-weather/**",
+  "crates/oracle/**",
+  "crates/oracle-web/Cargo.toml",
+  "crates/oracle-web/build.rs",
+  "crates/oracle-web/src/*.rs",
+  "crates/oracle-web/src/routes/**",
 ]
 always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
@@ -188,18 +159,12 @@ mem_per_shard_gb = 6
 paths = [
   "crates/core/**",
   "crates/daemon/**",
-  "crates/oracle/Cargo.toml",
-  "crates/oracle/build.rs",
-  "crates/oracle/migrations/**",
-  "crates/oracle/tests/properties.rs",
-  "crates/oracle/src/*.rs",
-  "crates/oracle/src/database/**",
-  "crates/oracle/src/lines/**",
-  "crates/oracle/src/publication/**",
-  "crates/oracle/src/routes/**",
-  "crates/oracle/src/sources/**",
-  "crates/oracle/src/startup/**",
-  "crates/oracle/src/weather_data/**",
+  "crates/oracle-weather/**",
+  "crates/oracle/**",
+  "crates/oracle-web/Cargo.toml",
+  "crates/oracle-web/build.rs",
+  "crates/oracle-web/src/*.rs",
+  "crates/oracle-web/src/routes/**",
 ]
 always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
@@ -219,8 +184,8 @@ jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
 paths = [
-  "crates/oracle/src/templates/**",
-  "crates/oracle/vendor/**",
+  "crates/oracle-web/src/templates/**",
+  "crates/oracle-web/vendor/**",
   "e2e/**",
 ]
 always_on = ["flake.nix", "flake.lock"]

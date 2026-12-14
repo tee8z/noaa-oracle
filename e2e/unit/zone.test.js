@@ -4,7 +4,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const script = path.resolve(__dirname, "../../crates/oracle/src/templates/layouts/head.js");
+const script = path.resolve(__dirname, "../../crates/oracle-web/src/templates/layouts/head.js");
 
 // Runs head.js with a browser in `zone` and the cookies in `cookies`.
 function load(zone, cookies) {

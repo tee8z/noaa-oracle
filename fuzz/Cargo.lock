@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "2.9.11"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "noaa-oracle-core"
-version = "2.9.11"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "log",
@@ -3281,30 +3281,21 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oracle"
-version = "2.9.11"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "aws-config",
- "aws-sdk-s3",
  "axum",
  "base64 0.23.1",
- "chrono",
- "chrono-tz",
  "clap",
  "dlctix",
- "duckdb",
  "fern",
- "flate2",
  "futures",
- "hex",
- "itertools 0.15.0",
- "lightningcss",
  "log",
- "maud",
  "noaa-oracle-core",
  "nostr",
- "oxc",
+ "oracle-weather",
+ "oracle-web",
  "pem-rfc7468",
  "prometheus",
  "rand 0.9.5",
@@ -3322,10 +3313,62 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing-appender",
  "utoipa",
- "utoipa-scalar",
  "uuid",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "oracle-weather"
+version = "2.10.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "chrono-tz",
+ "duckdb",
+ "flate2",
+ "futures",
+ "itertools 0.15.0",
+ "log",
+ "noaa-oracle-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-util",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "oracle-web"
+version = "2.10.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "flate2",
+ "futures",
+ "hex",
+ "lightningcss",
+ "log",
+ "maud",
+ "oracle-weather",
+ "oxc",
+ "serde",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "utoipa",
+ "utoipa-scalar",
+ "uuid",
 ]
 
 [[package]]

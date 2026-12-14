@@ -195,15 +195,85 @@ class LocalGateScopingTest(unittest.TestCase):
         self.assertIn("ui-unit: skipping (no matching changed files)", stdout)
         self.assertIn("gate-tests: skipping (no matching changed files)", stdout)
 
-    def test_virtual_oracle_web_template_applies_nextest_filter_runs_ui_unit_and_skips_fuzz_proptest(self):
-        web_filter = "test(templates::) or test(routes::ui::) or test(ui_fragments::)"
+    def test_oracle_weather_change_scopes_to_weather_web_and_oracle_and_skips_ui_and_nix(self):
         stdout, _, cmds = self.run_gate(
             env_overrides={
                 "ORDER_UP_TIER": "scoped",
-                "ORDER_UP_PACKAGES": "oracle",
-                "ORDER_UP_CARGO_P_ARGS": "-p oracle",
-                "ORDER_UP_NEXTEST_FILTER": web_filter,
-                "ORDER_UP_CHANGED_FILES": "crates/oracle/src/templates/pages/events.rs",
+                "ORDER_UP_PACKAGES": "oracle-weather oracle-web oracle",
+                "ORDER_UP_CARGO_P_ARGS": "-p oracle-weather -p oracle-web -p oracle",
+                "ORDER_UP_CHANGED_FILES": "crates/oracle-weather/src/weather_data.rs",
+            }
+        )
+        self.assertEqual(
+            cmds,
+            [
+                FMT_CMD,
+                FUZZ_CMD,
+                [
+                    "cargo",
+                    "clippy",
+                    "--locked",
+                    "-p",
+                    "oracle-weather",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                MACHETE_CMD,
+                [
+                    "env",
+                    "PROPTEST_CASES=256",
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "oracle",
+                    "--test",
+                    "properties",
+                ],
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--locked",
+                    "-p",
+                    "oracle-weather",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--no-tests=fail",
+                ],
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "oracle-weather",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--doc",
+                ],
+            ],
+        )
+        self.assertIn("nix-eval: skipping (no matching changed files)", stdout)
+        self.assertIn("ui-unit: skipping (no matching changed files)", stdout)
+        self.assertIn("gate-tests: skipping (no matching changed files)", stdout)
+
+    def test_oracle_web_template_scopes_to_web_and_oracle_runs_ui_unit_and_skips_fuzz_proptest(self):
+        stdout, _, cmds = self.run_gate(
+            env_overrides={
+                "ORDER_UP_TIER": "scoped",
+                "ORDER_UP_PACKAGES": "oracle-web oracle",
+                "ORDER_UP_CARGO_P_ARGS": "-p oracle-web -p oracle",
+                "ORDER_UP_CHANGED_FILES": "crates/oracle-web/src/templates/pages/events.rs",
             }
         )
         self.assertEqual(
@@ -214,6 +284,8 @@ class LocalGateScopingTest(unittest.TestCase):
                     "cargo",
                     "clippy",
                     "--locked",
+                    "-p",
+                    "oracle-web",
                     "-p",
                     "oracle",
                     "--all-targets",
@@ -228,33 +300,93 @@ class LocalGateScopingTest(unittest.TestCase):
                     "run",
                     "--locked",
                     "-p",
+                    "oracle-web",
+                    "-p",
                     "oracle",
                     "--no-tests=fail",
-                    "-E",
-                    web_filter,
+                ],
+                [
+                    "cargo",
+                    "test",
+                    "--locked",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--doc",
                 ],
                 UI_UNIT,
             ],
         )
         self.assertIn("fuzz: skipping (no matching changed files)", stdout)
         self.assertIn("proptest: skipping (no matching changed files)", stdout)
-        self.assertIn("doctests: skipping under narrowed nextest filter", stdout)
+        self.assertIn("nix-eval: skipping (no matching changed files)", stdout)
+        self.assertIn("gate-tests: skipping (no matching changed files)", stdout)
 
-    def test_virtual_oracle_web_helper_route_applies_filter_and_keeps_fuzz_proptest(self):
+    def test_oracle_web_template_with_explicit_nextest_filter_narrows_and_skips_oracle_doctests(self):
+        web_filter = "test(templates::) or test(routes::) or test(ui_fragments::)"
+        stdout, _, cmds = self.run_gate(
+            env_overrides={
+                "ORDER_UP_TIER": "scoped",
+                "ORDER_UP_PACKAGES": "oracle-web oracle",
+                "ORDER_UP_CARGO_P_ARGS": "-p oracle-web -p oracle",
+                "ORDER_UP_NEXTEST_FILTER": web_filter,
+                "ORDER_UP_CHANGED_FILES": "crates/oracle-web/src/templates/pages/events.rs",
+            }
+        )
+        self.assertEqual(
+            cmds,
+            [
+                FMT_CMD,
+                [
+                    "cargo",
+                    "clippy",
+                    "--locked",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                MACHETE_CMD,
+                [
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--locked",
+                    "-p",
+                    "oracle-web",
+                    "-p",
+                    "oracle",
+                    "--no-tests=fail",
+                    "-E",
+                    web_filter,
+                ],
+                ["cargo", "test", "--locked", "-p", "oracle-web", "--doc"],
+                UI_UNIT,
+            ],
+        )
+        self.assertIn("fuzz: skipping (no matching changed files)", stdout)
+        self.assertIn("proptest: skipping (no matching changed files)", stdout)
+
+    def test_oracle_web_helper_route_allows_filter_and_keeps_fuzz_proptest(self):
         web_filter = (
-            "test(templates::) or test(routes::ui::) or test(ui_fragments::) "
+            "test(templates::) or test(routes::) or test(ui_fragments::) "
             "or test(warming::) or test(startup::lifecycle_tests::)"
         )
         for path in (
-            "crates/oracle/src/routes/ui/forecast.rs",
-            "crates/oracle/src/routes/ui/htmx.rs",
-            "crates/oracle/src/routes/ui/local_day.rs",
+            "crates/oracle-web/src/routes/forecast.rs",
+            "crates/oracle-web/src/routes/htmx.rs",
+            "crates/oracle-web/src/routes/local_day.rs",
         ):
             with self.subTest(path=path):
                 stdout, stderr, cmds = self.run_gate(
                     env_overrides={
                         "ORDER_UP_TIER": "scoped",
-                        "ORDER_UP_PACKAGES": "oracle",
+                        "ORDER_UP_PACKAGES": "oracle-web oracle",
                         "ORDER_UP_NEXTEST_FILTER": web_filter,
                         "ORDER_UP_CHANGED_FILES": path,
                     }
@@ -269,6 +401,8 @@ class LocalGateScopingTest(unittest.TestCase):
                             "cargo",
                             "clippy",
                             "--locked",
+                            "-p",
+                            "oracle-web",
                             "-p",
                             "oracle",
                             "--all-targets",
@@ -294,15 +428,17 @@ class LocalGateScopingTest(unittest.TestCase):
                             "run",
                             "--locked",
                             "-p",
+                            "oracle-web",
+                            "-p",
                             "oracle",
                             "--no-tests=fail",
                             "-E",
                             web_filter,
                         ],
+                        ["cargo", "test", "--locked", "-p", "oracle-web", "--doc"],
                     ],
                 )
                 self.assertIn("ui-unit: skipping (no matching changed files)", stdout)
-                self.assertIn("doctests: skipping under narrowed nextest filter", stdout)
 
     def test_mixed_oracle_web_and_daemon_retains_daemon_doctests_under_filter(self):
         mixed_filter = "package(daemon) or (package(oracle) and (test(templates::)))"
@@ -341,15 +477,16 @@ class LocalGateScopingTest(unittest.TestCase):
             "crates/oracle/src/signing.rs",
             "crates/oracle/src/database/events.rs",
             "crates/oracle/src/routes/files/upload.rs",
-            "crates/oracle/src/routes/ui/dashboard.rs",
-            "crates/oracle/src/routes/ui/events.rs",
-            "crates/oracle/src/routes/ui/event_detail.rs",
-            "crates/oracle/src/routes/ui/fragments.rs",
-            "crates/oracle/src/routes/ui/weather.rs",
-            "crates/oracle/src/routes/ui/docs.rs",
-            "crates/oracle/src/routes/ui/raw_data.rs",
-            "crates/oracle/src/routes/ui/policy.rs",
-            "crates/oracle/src/routes/ui/mod.rs",
+            "crates/oracle-weather/src/weather_data.rs",
+            "crates/oracle-web/src/routes/dashboard.rs",
+            "crates/oracle-web/src/routes/events.rs",
+            "crates/oracle-web/src/routes/event_detail.rs",
+            "crates/oracle-web/src/routes/fragments.rs",
+            "crates/oracle-web/src/routes/weather.rs",
+            "crates/oracle-web/src/routes/docs.rs",
+            "crates/oracle-web/src/routes/raw_data.rs",
+            "crates/oracle-web/src/routes/policy.rs",
+            "crates/oracle-web/src/routes/mod.rs",
         ):
             with self.subTest(path=path):
                 # Even if a stale/misconfigured ORDER_UP_NEXTEST_FILTER is present,
@@ -464,8 +601,8 @@ class LocalGateScopingTest(unittest.TestCase):
             "fuzz",
             env_overrides={
                 "ORDER_UP_TIER": "scoped",
-                "ORDER_UP_PACKAGES": "oracle",
-                "ORDER_UP_CHANGED_FILES": "crates/oracle/src/templates/pages/events.rs",
+                "ORDER_UP_PACKAGES": "oracle-web oracle",
+                "ORDER_UP_CHANGED_FILES": "crates/oracle-web/src/templates/pages/events.rs",
             },
         )
         self.assertEqual(cmds_fuzz, [FUZZ_CMD])
@@ -512,6 +649,10 @@ class LocalGateScopingTest(unittest.TestCase):
             ".github/workflows/ci.yml",
             "crates/core/src/shef.rs",
             "crates/oracle/Cargo.toml",
+            "crates/oracle-weather/Cargo.toml",
+            "crates/oracle-web/Cargo.toml",
+            "crates/oracle-web/build.rs",
+            "crates/oracle-web/vendor/htmx/4.0.0/htmx.min.js",
             "crates/oracle/migrations/20261213000001_streak_events.sql",
         ):
             with self.subTest(path=path):
@@ -609,7 +750,7 @@ class LocalGateScopingTest(unittest.TestCase):
             "../README.md",
             "docs/..",
             "..",
-            "crates/oracle/src/templates/../../auth.rs",
+            "crates/oracle-web/src/templates/../../port.rs",
             "/etc/passwd",
             "docs\\quality.md",
         ):
@@ -627,7 +768,7 @@ class LocalGateScopingTest(unittest.TestCase):
                 self.assertIn(FULL_DOCTEST, cmds_all)
                 self.assertIn(GATE_TESTS, cmds_all)
 
-                # Traversal path inside crates/oracle/src/templates/... must also reject virtual filter.
+                # Traversal path inside crates/oracle-web/src/templates/... must also reject virtual filter.
                 _, stderr_t, cmds_t = self.run_gate(
                     "--factory-phase",
                     "tests",

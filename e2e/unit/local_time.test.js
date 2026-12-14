@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const script = path.resolve(
   __dirname,
-  "../../crates/oracle/src/templates/components/time/local_time.js",
+  "../../crates/oracle-web/src/templates/components/time/local_time.js",
 );
 
 function load(elements, readyState) {

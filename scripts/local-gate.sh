@@ -129,18 +129,18 @@ is_explicit_non_rust_path() {
     esac
 }
 
-# Strictly operator-free, non-CSP-boundary UI files covered by [scope.virtual.oracle-web].
-# OperatorView-branching handlers (dashboard, events, event_detail, fragments, weather),
-# CSP/nosniff handlers (docs, raw_data, policy), routes/ui/mod.rs, and all other
-# oracle paths intentionally fail closed.
+# Strictly operator-free, non-CSP-boundary UI files in crates/oracle-web/.
+# OperatorView-branching handlers (routes/{dashboard,events,event_detail,fragments,weather}.rs),
+# CSP/nosniff handlers (routes/{docs,raw_data,policy}.rs), routes/mod.rs, all oracle-weather
+# paths, and all oracle paths intentionally fail closed against narrowed nextest filters.
 is_oracle_web_path() {
     is_unsafe_changed_path "$1" && return 1
     case $1 in
         AGENTS.md|*/AGENTS.md) return 1 ;;
-        crates/oracle/src/routes/ui/forecast.rs|\
-        crates/oracle/src/routes/ui/htmx.rs|\
-        crates/oracle/src/routes/ui/local_day.rs|\
-        crates/oracle/src/templates/*)
+        crates/oracle-web/src/routes/forecast.rs|\
+        crates/oracle-web/src/routes/htmx.rs|\
+        crates/oracle-web/src/routes/local_day.rs|\
+        crates/oracle-web/src/templates/*)
             return 0
             ;;
         *)
@@ -149,15 +149,19 @@ is_oracle_web_path() {
     esac
 }
 
-# True when ORDER_UP_CHANGED_FILES contains no non-oracle-web files under crates/oracle/.
-# Fails closed if any path is unsafe or touches a non-virtual oracle file.
+# True when ORDER_UP_CHANGED_FILES contains no protected oracle / oracle-weather /
+# operator-or-CSP oracle-web files. Fails closed if any path is unsafe or outside
+# pure template/UI helper paths before allowing a narrowed ORDER_UP_NEXTEST_FILTER.
 oracle_changed_files_allow_virtual_filter() {
     local path
     for path in "${changed_files[@]}"; do
         is_unsafe_changed_path "$path" && return 1
         case $path in
             AGENTS.md|*/AGENTS.md) return 1 ;;
-            crates/oracle/*)
+            crates/oracle/*|crates/oracle-weather/*)
+                return 1
+                ;;
+            crates/oracle-web/*)
                 is_oracle_web_path "$path" || return 1
                 ;;
         esac
@@ -194,7 +198,7 @@ all_changed_files_recognized_for_skip() {
             continue
         fi
         case $path in
-            crates/core/*|crates/*/Cargo.toml|crates/*/build.rs|crates/oracle/migrations/*|crates/oracle/vendor/*)
+            crates/core/*|crates/*/Cargo.toml|crates/*/build.rs|crates/oracle/migrations/*|crates/oracle-web/vendor/*)
                 return 1
                 ;;
             crates/*)
@@ -239,13 +243,13 @@ changed_files_match_phase() {
                 ;;
             fuzz)
                 case $path in
-                    fuzz/*|scripts/fuzz/*|crates/core/*|crates/daemon/*|\
+                    fuzz/*|scripts/fuzz/*|crates/core/*|crates/daemon/*|crates/oracle-weather/*|crates/oracle/*|\
                     Cargo.toml|Cargo.lock|rust-toolchain.toml|flake.nix|flake.lock)
                         return 0
                         ;;
-                    crates/oracle/src/templates/*)
+                    crates/oracle-web/src/templates/*)
                         ;;
-                    crates/oracle/*)
+                    crates/oracle-web/*)
                         return 0
                         ;;
                 esac
@@ -259,20 +263,20 @@ changed_files_match_phase() {
                 ;;
             proptest)
                 case $path in
-                    crates/core/*|crates/daemon/*|\
+                    crates/core/*|crates/daemon/*|crates/oracle-weather/*|crates/oracle/*|\
                     Cargo.toml|Cargo.lock|rust-toolchain.toml|flake.nix|flake.lock)
                         return 0
                         ;;
-                    crates/oracle/src/templates/*)
+                    crates/oracle-web/src/templates/*)
                         ;;
-                    crates/oracle/*)
+                    crates/oracle-web/*)
                         return 0
                         ;;
                 esac
                 ;;
             ui-unit)
                 case $path in
-                    crates/oracle/src/templates/*|crates/oracle/vendor/*|e2e/*|flake.nix|flake.lock)
+                    crates/oracle-web/src/templates/*|crates/oracle-web/vendor/*|e2e/*|flake.nix|flake.lock)
                         return 0
                         ;;
                 esac

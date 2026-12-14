@@ -1,0 +1,53 @@
+[package]
+name = "oracle-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NOAA Oracle HTML templates, UI routes, and embedded static assets"
+
+[dependencies]
+# Internal
+oracle-weather.workspace = true
+
+# Core
+thiserror.workspace = true
+serde.workspace = true
+async-trait = "0.1"
+
+# Async
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+futures.workspace = true
+
+# Web framework & templates
+axum = { version = "0.8", features = ["http1", "json", "query", "tokio"] }
+maud = { version = "0.27", features = ["axum"] }
+
+# API docs page (/docs)
+utoipa = { version = "5.5", features = ["axum_extras", "time", "uuid", "preserve_order", "preserve_path_order"] }
+utoipa-scalar = { version = "0.3", features = ["axum"] }
+
+# Logging & time & ids
+log.workspace = true
+time.workspace = true
+uuid = { version = "1.26", features = ["v7", "serde"] }
+
+[build-dependencies]
+flate2 = "1.1"
+hex = "0.4"
+lightningcss = { version = "=1.0.0-alpha.72", default-features = false }
+oxc = { version = "=0.151.0", default-features = false, features = ["codegen", "minifier"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+duckdb = "1.10505"
+flate2 = "1.1"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+
+[package.metadata.cargo-machete]
+ignored = ["flate2", "hex", "lightningcss", "oxc", "sha2"]
+
+[lints]
+workspace = true

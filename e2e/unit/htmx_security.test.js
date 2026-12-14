@@ -5,7 +5,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.resolve(
-  __dirname, "../../crates/oracle/src/templates/layouts/htmx_security.js",
+  __dirname, "../../crates/oracle-web/src/templates/layouts/htmx_security.js",
 ), "utf8");
 
 test("Trusted Types is installed before htmx processes the document or requests return", () => {

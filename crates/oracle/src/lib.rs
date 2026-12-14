@@ -5,31 +5,30 @@
 //! configuration, the router, the event types on the wire, and the
 //! capabilities that back them.
 
-mod app_error;
 pub mod auth;
-mod cache;
-pub mod calendar;
 pub mod config;
 pub mod database;
 pub mod events;
-pub mod file_access;
-pub mod heavy;
 pub mod lines;
 pub mod metrics;
 pub mod oracle;
 pub mod publication;
 pub mod request_context;
 pub mod routes;
-pub mod scoring;
 pub mod signing;
-pub mod sources;
 mod startup;
 pub mod statement;
 pub mod telemetry;
-mod templates;
-pub mod weather_data;
+mod web_adapter;
 
-pub use app_error::AppError;
+pub use oracle_weather::{
+    AppError, DailyObservation, FileData, FileParams, Forecast, ForecastRequest, Observation,
+    ObservationRequest, ParquetFileName, ScoringRules, Station, StreakConfig,
+    StreakEliminationReason, StreakPickMode, StreakPickOutcome, StreakPrediction, StreakStanding,
+    TemperatureUnit, WeatherData, app_error, cache, calendar, file_access, heavy, scoring, sources,
+    weather_data,
+};
+
 pub use config::{Cli, Configuration, setup_logger};
 pub use database::Database;
 pub use events::{
@@ -37,11 +36,4 @@ pub use events::{
     EventStatus, EventSummary, ScoringField, StreakRoundPick, StreakRoundStatus, StreakRoundView,
     SubmitStreakPick, ValueOptions, Weather, WeatherChoices, WeatherEntry,
 };
-pub use file_access::{FileData, FileParams, ParquetFileName};
-pub use routes::{ForecastRequest, ObservationRequest, TemperatureUnit};
-pub use scoring::{
-    ScoringRules, StreakConfig, StreakEliminationReason, StreakPickMode, StreakPickOutcome,
-    StreakPrediction, StreakStanding,
-};
 pub use startup::{AppParts, AppState, Background, EtlRejected, app, run_until_stop};
-pub use weather_data::{DailyObservation, Forecast, Observation, Station, WeatherData};

@@ -60,6 +60,8 @@ jobs:
               - '.github/workflows/ci.yml'
             e2e:
               - 'crates/oracle/**'
+              - 'crates/oracle-weather/**'
+              - 'crates/oracle-web/**'
               - 'crates/core/**'
               - 'e2e/fixtures/**'
               - 'e2e/tests/**'
@@ -75,8 +77,8 @@ jobs:
               - '.cargo/**'
               - '.github/workflows/ci.yml'
             ui_unit:
-              - 'crates/oracle/src/templates/**'
-              - 'crates/oracle/vendor/**'
+              - 'crates/oracle-web/src/templates/**'
+              - 'crates/oracle-web/vendor/**'
               - 'e2e/unit/**'
               - '.github/workflows/ci.yml'
             nix:

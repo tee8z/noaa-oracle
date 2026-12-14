@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/daemon", "crates/oracle"]
+members = [
+    "crates/core",
+    "crates/daemon",
+    "crates/oracle",
+    "crates/oracle-weather",
+    "crates/oracle-web",
+]
 
 [workspace.package]
 version = "2.10.0"
@@ -13,6 +19,8 @@ authors = ["tee8z"]
 [workspace.dependencies]
 # Internal crates
 noaa-oracle-core = { path = "crates/core" }
+oracle-weather = { path = "crates/oracle-weather" }
+oracle-web = { path = "crates/oracle-web" }
 
 # Errors and serialization
 anyhow = "1.0"

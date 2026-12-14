@@ -2,38 +2,28 @@ use axum::{
     Json,
     extract::{Query, State, rejection::QueryRejection},
 };
-use core::fmt;
 use futures::stream::{self, StreamExt};
 use log::warn;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::Arc;
-use time::{Duration, OffsetDateTime};
-use utoipa::{IntoParams, ToSchema};
+use time::OffsetDateTime;
+use utoipa::IntoParams;
+
+pub use oracle_weather::query::{
+    DEFAULT_WINDOW, ForecastRequest, MAX_STATIONS, MAX_WINDOW, ObservationRequest,
+    PUBLIC_FORECAST_HISTORY, TemperatureUnit, bounded_window, split_station_ids,
+};
 
 use crate::{
     AppError, AppState,
     cache::Cached,
-    file_access::FileParams,
     heavy::release_freed_memory_now_and_then,
     routes::Audience,
     weather_data::{
-        DEFAULT_DAYS, DEFAULT_WINDOW_HOURS, DERIVED_WINDOW, DailyObservation, EligibleStation,
-        Forecast, MAX_WINDOW_HOURS, Observation, Station, forecast_generated_window,
-        validate_station_id,
+        DEFAULT_DAYS, DEFAULT_WINDOW_HOURS, DailyObservation, EligibleStation, Forecast,
+        MAX_WINDOW_HOURS, Observation, Station, forecast_generated_window, validate_station_id,
     },
 };
-
-/// Stations one public query may name.
-pub const MAX_STATIONS: usize = 100;
-/// Longest time range one public query may cover.
-pub const MAX_WINDOW: Duration = Duration::days(31);
-/// Range used when a query gives no bounds.
-const DEFAULT_WINDOW: Duration = Duration::days(7);
-/// How far back the forecast issues a public query reads may begin: as far
-/// as query-ready copies of the published files reach. Older issues would
-/// be read from the published files, seconds and a gigabyte or more per
-/// request; they remain downloadable from `/files`.
-pub const PUBLIC_FORECAST_HISTORY: Duration = DERIVED_WINDOW;
 
 /// Validates the station list of a public query: 1 to [`MAX_STATIONS`]
 /// valid ids.
@@ -48,28 +38,6 @@ fn checked_stations(station_ids: &str) -> Result<Vec<String>, AppError> {
         validate_station_id(id)?;
     }
     Ok(ids)
-}
-
-/// Fills in missing bounds around `now` and rejects ranges longer than
-/// [`MAX_WINDOW`], so a public query never scans all history.
-pub fn bounded_window(
-    start: Option<OffsetDateTime>,
-    end: Option<OffsetDateTime>,
-    now: OffsetDateTime,
-) -> Result<(OffsetDateTime, OffsetDateTime), AppError> {
-    let (start, end) = match (start, end) {
-        (Some(start), Some(end)) => (start, end),
-        (Some(start), None) => (start, start.saturating_add(DEFAULT_WINDOW)),
-        (None, Some(end)) => (end.saturating_sub(DEFAULT_WINDOW), end),
-        (None, None) => (now - DEFAULT_WINDOW, now),
-    };
-    if end < start || end - start > MAX_WINDOW {
-        return Err(AppError::InvalidRequest(format!(
-            "time range must be ordered and at most {} days",
-            MAX_WINDOW.whole_days()
-        )));
-    }
-    Ok((start, end))
 }
 
 /// Forecasts issued in the last 10 days (`generated_start` and
@@ -127,104 +95,6 @@ fn checked_forecast_history(req: &ForecastRequest, now: OffsetDateTime) -> Resul
         )));
     }
     Ok(())
-}
-
-#[derive(Clone, Serialize, Deserialize, IntoParams)]
-pub struct ForecastRequest {
-    /// Start of the forecast period (the time being forecast)
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub start: Option<OffsetDateTime>,
-    /// End of the forecast period (the time being forecast)
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub end: Option<OffsetDateTime>,
-    /// Start of when the forecast was generated/made
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub generated_start: Option<OffsetDateTime>,
-    /// End of when the forecast was generated/made
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub generated_end: Option<OffsetDateTime>,
-    pub station_ids: String,
-    #[serde(default)]
-    pub temperature_unit: TemperatureUnit,
-}
-
-impl ForecastRequest {
-    pub fn station_ids(&self) -> Vec<String> {
-        split_station_ids(&self.station_ids)
-    }
-}
-
-/// Splits a comma separated list, dropping blanks. Validation happens in
-/// the weather layer before any id reaches SQL.
-fn split_station_ids(station_ids: &str) -> Vec<String> {
-    station_ids
-        .split(',')
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-impl From<&ForecastRequest> for FileParams {
-    fn from(value: &ForecastRequest) -> Self {
-        FileParams {
-            start: value.start,
-            end: value.end,
-            observations: Some(false),
-            forecasts: Some(true),
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, IntoParams)]
-pub struct ObservationRequest {
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub start: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339::option")]
-    #[serde(default)]
-    pub end: Option<OffsetDateTime>,
-    pub station_ids: String,
-    #[serde(default)]
-    pub temperature_unit: TemperatureUnit,
-}
-
-impl ObservationRequest {
-    pub fn station_ids(&self) -> Vec<String> {
-        split_station_ids(&self.station_ids)
-    }
-}
-
-impl From<&ObservationRequest> for FileParams {
-    fn from(value: &ObservationRequest) -> Self {
-        FileParams {
-            start: value.start,
-            end: value.end,
-            observations: Some(true),
-            forecasts: Some(false),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum TemperatureUnit {
-    Celsius,
-    #[default]
-    Fahrenheit,
-}
-
-impl fmt::Display for TemperatureUnit {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TemperatureUnit::Celsius => write!(f, "celsius"),
-            TemperatureUnit::Fahrenheit => write!(f, "fahrenheit"),
-        }
-    }
 }
 
 #[utoipa::path(
@@ -519,7 +389,7 @@ pub async fn eligible_stations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::macros::datetime;
+    use time::{Duration, macros::datetime};
 
     #[test]
     fn public_queries_get_bounded_windows() {

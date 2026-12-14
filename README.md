@@ -47,7 +47,7 @@ just build
 
 ### Without Nix
 
-The oracle crate links against the DuckDB C library. Find the required DuckDB version in the `duckdb` line of `crates/oracle/Cargo.toml`. Download that release (for example `libduckdb-linux-amd64.zip`) from [DuckDB releases](https://github.com/duckdb/duckdb/releases) and point to it:
+The oracle-weather crate links against the DuckDB C library. Find the required DuckDB version in the `duckdb` line of `crates/oracle-weather/Cargo.toml`. Download that release (for example `libduckdb-linux-amd64.zip`) from [DuckDB releases](https://github.com/duckdb/duckdb/releases) and point to it:
 
 ```bash
 # Extract and set environment variables
@@ -125,7 +125,7 @@ uploader_pubkeys = ["npub1..."]
 The pipeline is source independent: a daemon publishes parquet files, the
 oracle reads them, scores entries against a baseline, and attests the
 ranking. To attest something other than NOAA weather, implement
-`OutcomeSource` (`crates/oracle/src/sources/`) for the oracle side: valid
+`OutcomeSource` (`crates/oracle-weather/src/sources/`) for the oracle side: valid
 targets, metrics with their "par" rules, and baseline/observed readings for
 an observation window. To offer `lines` scoring, mark metrics `calibrated`
 and list the tracked targets in `line_targets`; the oracle then reads the

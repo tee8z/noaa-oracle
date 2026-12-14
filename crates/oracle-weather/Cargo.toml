@@ -1,0 +1,66 @@
+[package]
+name = "oracle-weather"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NOAA Oracle weather data queries, DuckDB/Parquet storage, sources, and scoring"
+
+[features]
+default = []
+bundled = ["duckdb/bundled"]
+
+[dependencies]
+# Internal
+noaa-oracle-core.workspace = true
+
+# Core
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Async
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+futures.workspace = true
+async-trait = "0.1"
+
+# HTTP body / error response integration
+axum = { version = "0.8", default-features = false, features = ["json"] }
+
+# Weather data (parquet files queried in-process)
+duckdb = "1.10505"
+
+# Provenance verification (SHEF/forecast source receipts)
+base64 = "0.23"
+flate2 = "1.1"
+sha2 = "0.11"
+
+# Logging
+log.workspace = true
+
+# Time
+time.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+
+# OpenAPI schema derives on request/response/scoring types
+utoipa = { version = "5.5", features = ["axum_extras", "time", "uuid", "preserve_order", "preserve_path_order"] }
+
+# S3 (optional at runtime, for serving parquet files from a bucket)
+aws-sdk-s3.workspace = true
+aws-config.workspace = true
+
+# Other
+uuid = { version = "1.26", features = ["v7", "serde"] }
+itertools = "0.15"
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.resolve(
   __dirname,
-  "../../crates/oracle/src/templates/pages/raw_data/raw_data.js",
+  "../../crates/oracle-web/src/templates/pages/raw_data/raw_data.js",
 ), "utf8");
 
 // A small DOM boundary: rendering, schema/status updates and the real control selectors

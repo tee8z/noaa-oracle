@@ -5,7 +5,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.resolve(
-  __dirname, "../../crates/oracle/src/templates/layouts/telemetry.js",
+  __dirname, "../../crates/oracle-web/src/templates/layouts/telemetry.js",
 ), "utf8");
 
 // A page element: enough of closest/matches for the beacon's selectors.

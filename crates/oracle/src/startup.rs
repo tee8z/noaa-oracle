@@ -23,20 +23,15 @@ use crate::{
     request_context::{self, PARENT_REQUEST_ID, REQUEST_ID, RequestSettings, SESSION_ID},
     routes::discovery::{DiscoveryForecasts, DiscoveryKey},
     routes::stations::ObservationKey,
-    routes::ui::WeatherKey,
     routes::window_compatibility::{PlanKey, WindowCompatibility},
     routes::{
-        add_event_entries, create_event, current_lines, daily_observations, dashboard_handler,
-        download, event_detail_handler, events_handler, files, forecast_handler, forecasts,
-        get_event, get_event_entry, get_event_rounds, get_npub, get_pubkey, get_stations, health,
-        healthy, line_history, list_events, list_sources, observations, raw_data_handler, ready,
-        station_handler, submit_streak_pick,
-        ui::{docs_router, policy::content_security_policy},
-        update_data, upload, warm_caches, weather_handler,
+        add_event_entries, create_event, current_lines, daily_observations, download, files,
+        forecasts, get_event, get_event_entry, get_event_rounds, get_npub, get_pubkey,
+        get_stations, health, healthy, line_history, list_events, list_sources, observations,
+        ready, submit_streak_pick, update_data, upload, warm_caches,
     },
     sources::{NoaaWeather, Sources},
     telemetry::{self, Limits},
-    templates::{assets::serve_asset, fragments::WeatherDisplay},
     weather_data::{
         self, DEFAULT_DAYS, DEFAULT_WINDOW_HOURS, EligibleStation, Observation, PRECOMPUTED_DAYS,
         Station, WeatherAccess, WeatherData,
@@ -58,6 +53,9 @@ use axum::{
 };
 use futures::FutureExt;
 use log::{error, info, warn};
+use oracle_web::{
+    ObservationPeriod, WeatherDisplay, WeatherKey, docs_router, serve_asset, ui_router,
+};
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -467,10 +465,8 @@ impl AppState {
                 .iter()
                 .map(|row| {
                     let period = match &row.observation_period {
-                        crate::templates::fragments::ObservationPeriod::Today { zone } => {
-                            zone.capacity()
-                        }
-                        crate::templates::fragments::ObservationPeriod::Selected { start, end } => {
+                        ObservationPeriod::Today { zone } => zone.capacity(),
+                        ObservationPeriod::Selected { start, end } => {
                             start.capacity() + end.capacity()
                         }
                     };
@@ -1279,17 +1275,7 @@ fn build_app(app_state: Arc<AppState>, allow_cors: bool, include_raw_data: bool)
     let request_settings = app_state.request_settings.clone();
 
     // Pages and the fragments htmx swaps into them.
-    let mut ui = Router::new()
-        .route("/", get(dashboard_handler))
-        .route("/events", get(events_handler))
-        .route("/events/{event_id}", get(event_detail_handler))
-        .route("/fragments/weather", get(weather_handler))
-        .route("/fragments/forecast/{station_id}", get(forecast_handler))
-        .route("/fragments/station/{station_id}", get(station_handler));
-    if include_raw_data {
-        ui = ui.route("/raw", get(raw_data_handler));
-    }
-    let ui = ui.layer(middleware::from_fn(content_security_policy));
+    let ui = ui_router::<AppState>(include_raw_data);
 
     // Admission bounds archive enumeration and waiting query work before a
     // handler touches caches or files. The ETL has a separate reserved slot.

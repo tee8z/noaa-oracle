@@ -43,25 +43,7 @@ const PRUNE_AFTER_LOOKBACK: Duration = Duration::days(7);
 /// How far back `GET /oracle/lines/history` reads.
 pub const RECENT_HISTORY: Duration = Duration::days(30);
 
-/// Where Par sits on the miss `observed - baseline`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct Band {
-    pub lower: f64,
-    pub upper: f64,
-}
-
-impl Band {
-    /// The outcome of a miss. Both cuts belong to Par.
-    pub fn outcome(self, miss: f64) -> ValueOptions {
-        if miss < self.lower {
-            ValueOptions::Under
-        } else if miss > self.upper {
-            ValueOptions::Over
-        } else {
-            ValueOptions::Par
-        }
-    }
-}
+pub use oracle_weather::scoring::Band;
 
 /// Cuts between past misses that come closest to three equal outcomes, or
 /// `None` with fewer than three distinct finite misses.
