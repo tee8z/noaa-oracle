@@ -3,6 +3,63 @@
 # commit; a candidate that edits it stops for manual review.
 version = 2
 
+[scope]
+cargo_workspace = true
+# Explicit root-anchored non-code paths; AGENTS.md / **/AGENTS.md (including
+# docs/AGENTS.md) are protected and escalated in escalate_all so they never skip.
+ignore = [
+  "docs/**",
+  "README.md",
+  "LICENSE",
+  ".gitignore",
+]
+escalate_all = [
+  "AGENTS.md",
+  "**/AGENTS.md",
+  "Cargo.toml",
+  "Cargo.lock",
+  "crates/**/Cargo.toml",
+  "crates/**/build.rs",
+  "fuzz/Cargo.toml",
+  "fuzz/Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/**",
+  "flake.nix",
+  "flake.lock",
+  ".order-up.toml",
+  ".github/workflows/**",
+  "scripts/local-gate.sh",
+  "scripts/fuzz/**",
+  "scripts/ci-nix-cache.sh",
+  "scripts/validate-release-versions.py",
+  "migrations/**",
+  "crates/oracle/migrations/**",
+  "crates/oracle/vendor/**",
+  "deploy/**",
+  "config/**",
+  "crates/core/**",
+]
+
+[scope.virtual.oracle-web]
+crate = "oracle"
+# Only strictly operator-free, non-CSP-boundary UI files belong here:
+# templates/** and the pure UI helpers/cache builder (htmx, local_day, forecast).
+# OperatorView-branching handlers (routes/ui/{dashboard,events,event_detail,
+# fragments,weather}.rs), CSP/nosniff-attaching handlers (routes/ui/{docs,
+# raw_data,policy}.rs), OperatorView marker (routes/ui/mod.rs), Audience/router
+# wiring (routes/mod.rs), auth, signing, attestation, settlement, database, file
+# upload/download, and API routes stay outside this virtual scope so edits to
+# them fail closed to full `oracle` verification.
+paths = [
+  "crates/oracle/src/routes/ui/forecast.rs",
+  "crates/oracle/src/routes/ui/htmx.rs",
+  "crates/oracle/src/routes/ui/local_day.rs",
+  "crates/oracle/src/templates/**",
+]
+nextest_filter = "test(templates::) or test(routes::ui::) or test(ui_fragments::) or test(warming::) or test(startup::lifecycle_tests::) or test(events::unlisted_events_stay) or test(events::event_pages_) or test(events::event_filters_) or test(events::htmx_reloads_) or test(events::the_api_reference_) or test(events::pages_allow_only_) or test(metrics::the_private_router_) or test(lifecycle::an_empty_window_blocks_)"
+crap_scope = "changed-files"
+
 [stages.fmt]
 name = "Formatting"
 trigger = ["quick"]
@@ -16,12 +73,12 @@ always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
 [stages.clippy]
 name = "Clippy"
 trigger = ["quick"]
-argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "clippy"]
 hours = 1
 jobs_per_shard = 6
 mem_per_shard_gb = 6
 paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
-always_on = ["flake.nix", "flake.lock"]
+always_on = ["flake.nix", "flake.lock", ".cargo/**"]
 
 [stages.fuzz-check]
 name = "Fuzz targets typecheck"
@@ -30,18 +87,34 @@ argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash"
 hours = 1
 jobs_per_shard = 4
 mem_per_shard_gb = 6
-paths = ["crates/**", "fuzz/**", "Cargo.toml", "Cargo.lock"]
-always_on = ["flake.nix", "flake.lock"]
+paths = [
+  "fuzz/**",
+  "scripts/fuzz/**",
+  "crates/core/**",
+  "crates/daemon/**",
+  "crates/oracle/Cargo.toml",
+  "crates/oracle/build.rs",
+  "crates/oracle/migrations/**",
+  "crates/oracle/src/*.rs",
+  "crates/oracle/src/database/**",
+  "crates/oracle/src/lines/**",
+  "crates/oracle/src/publication/**",
+  "crates/oracle/src/routes/**",
+  "crates/oracle/src/sources/**",
+  "crates/oracle/src/startup/**",
+  "crates/oracle/src/weather_data/**",
+]
+always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
 [stages.gate]
 name = "Full local gate"
-trigger = ["verification", "on-demand"]
+trigger = ["verification", "on-demand", "scheduled", "pre-release"]
 cwd = "."
 argv = ["bash", "scripts/local-gate.sh"]
 hours = 3
 jobs_per_shard = 6
 mem_per_shard_gb = 8
-notes = "Ordered verification gate covering formatting, nix-eval, fuzz target checks, clippy, unused dependency check (machete), property tests, workspace nextest suite, and UI unit tests."
+notes = "Ordered verification gate covering formatting, nix-eval, fuzz target checks, clippy, unused dependency check (machete), property tests, workspace nextest suite, UI unit tests, and gate-script unit tests; PRs run scoped via [scope] and scheduled/pre-release/full tiers run the full omnibus suite."
 
 [stages.gate.phases.format]
 name = "format"
@@ -49,6 +122,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "format"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "fuzz/**"]
+always_on = ["rust-toolchain.toml", "flake.nix", "flake.lock"]
 
 [stages.gate.phases.nix-eval]
 name = "nix-eval"
@@ -56,6 +131,9 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "nix-eval"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 3
+paths = ["flake.nix", "flake.lock", "scripts/ci-nix-cache.sh"]
+always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+only_tiers = ["full", "scheduled", "pre-release"]
 
 [stages.gate.phases.fuzz]
 name = "fuzz"
@@ -64,6 +142,24 @@ jobs_per_shard = 4
 fixtures = "checkout"
 mem_per_shard_gb = 6
 background = true
+paths = [
+  "fuzz/**",
+  "scripts/fuzz/**",
+  "crates/core/**",
+  "crates/daemon/**",
+  "crates/oracle/Cargo.toml",
+  "crates/oracle/build.rs",
+  "crates/oracle/migrations/**",
+  "crates/oracle/src/*.rs",
+  "crates/oracle/src/database/**",
+  "crates/oracle/src/lines/**",
+  "crates/oracle/src/publication/**",
+  "crates/oracle/src/routes/**",
+  "crates/oracle/src/sources/**",
+  "crates/oracle/src/startup/**",
+  "crates/oracle/src/weather_data/**",
+]
+always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
 [stages.gate.phases.clippy]
 name = "clippy"
@@ -71,6 +167,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "clippy"]
 jobs_per_shard = 6
 fixtures = "checkout"
 mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+always_on = ["flake.nix", "flake.lock", ".cargo/**"]
 
 [stages.gate.phases.machete]
 name = "machete"
@@ -78,6 +176,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "machete"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.gate.phases.proptest]
 name = "proptest"
@@ -85,6 +185,23 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "proptest"]
 jobs_per_shard = 4
 fixtures = "checkout"
 mem_per_shard_gb = 6
+paths = [
+  "crates/core/**",
+  "crates/daemon/**",
+  "crates/oracle/Cargo.toml",
+  "crates/oracle/build.rs",
+  "crates/oracle/migrations/**",
+  "crates/oracle/tests/properties.rs",
+  "crates/oracle/src/*.rs",
+  "crates/oracle/src/database/**",
+  "crates/oracle/src/lines/**",
+  "crates/oracle/src/publication/**",
+  "crates/oracle/src/routes/**",
+  "crates/oracle/src/sources/**",
+  "crates/oracle/src/startup/**",
+  "crates/oracle/src/weather_data/**",
+]
+always_on = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "flake.nix", "flake.lock"]
 
 [stages.gate.phases.tests]
 name = "tests"
@@ -92,6 +209,8 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "tests"]
 jobs_per_shard = 6
 fixtures = "checkout"
 mem_per_shard_gb = 8
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+always_on = ["flake.nix", "flake.lock", ".cargo/**", ".config/**"]
 
 [stages.gate.phases.ui-unit]
 name = "ui-unit"
@@ -99,6 +218,26 @@ argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "ui-unit"]
 jobs_per_shard = 2
 fixtures = "checkout"
 mem_per_shard_gb = 2
+paths = [
+  "crates/oracle/src/templates/**",
+  "crates/oracle/vendor/**",
+  "e2e/**",
+]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.gate.phases.gate-tests]
+name = "gate-tests"
+argv = ["bash", "scripts/local-gate.sh", "--factory-phase", "gate-tests"]
+jobs_per_shard = 1
+fixtures = "checkout"
+mem_per_shard_gb = 1
+paths = [
+  "scripts/local-gate.sh",
+  "scripts/test_local_gate.py",
+  ".order-up.toml",
+  ".github/workflows/ci.yml",
+]
+always_on = ["flake.nix", "flake.lock"]
 
 [stages.mutation]
 name = "Mutation campaign"
@@ -118,6 +257,7 @@ notes = "LLVM coverage-guided batched mutation testing across the workspace; inc
 [stages.fuzz-smoke]
 name = "Fuzz smoke run for a candidate"
 trigger = ["extended"]
+only_tiers = ["extended"]
 cwd = "."
 argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "smoke"]
 hours = 2
@@ -128,6 +268,7 @@ notes = "Bounded smoke run (2,000 inputs per target) across every libFuzzer targ
 [stages.fuzz]
 name = "Time-boxed fuzz campaign"
 trigger = ["scheduled"]
+only_tiers = ["scheduled"]
 cwd = "."
 argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "campaign", "--time", "7200"]
 hours = 3
@@ -138,6 +279,7 @@ notes = "Scheduled time-boxed libFuzzer campaign across all noaa-oracle targets.
 [stages.flake-extended]
 name = "Full flake check"
 trigger = ["scheduled", "pre-release", "extended"]
+only_tiers = ["scheduled", "pre-release", "extended"]
 cwd = "."
 argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
 hours = 4

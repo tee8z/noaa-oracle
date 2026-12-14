@@ -19,9 +19,112 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # GitHub's PR-files endpoint returns at most 3,000 files, and non-PR events
+      # (such as pushes to master) always fail closed to the full CI matrix.
+      rust: ${{ steps.filter.outputs.rust == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+      e2e: ${{ steps.filter.outputs.e2e == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+      ui_unit: ${{ steps.filter.outputs.ui_unit == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+      nix: ${{ steps.filter.outputs.nix == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+      release_meta: ${{ steps.filter.outputs.release_meta == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+      gate_scripts: ${{ steps.filter.outputs.gate_scripts == 'true' || github.event_name != 'pull_request' || github.event.pull_request.changed_files >= 3000 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          token: ${{ github.token }}
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'fuzz/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
+              - '.config/**'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            e2e:
+              - 'crates/oracle/**'
+              - 'crates/core/**'
+              - 'e2e/fixtures/**'
+              - 'e2e/tests/**'
+              - 'e2e/package.json'
+              - 'e2e/package-lock.json'
+              - 'e2e/playwright.config.js'
+              - 'config/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.cargo/**'
+              - '.github/workflows/ci.yml'
+            ui_unit:
+              - 'crates/oracle/src/templates/**'
+              - 'crates/oracle/vendor/**'
+              - 'e2e/unit/**'
+              - '.github/workflows/ci.yml'
+            nix:
+              - 'flake.nix'
+              - 'flake.lock'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**/Cargo.toml'
+              - 'rust-toolchain.toml'
+              - 'scripts/ci-nix-cache.sh'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/nix.yml'
+            release_meta:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**/Cargo.toml'
+              - 'flake.nix'
+              - 'deploy/helm/**'
+              - 'scripts/validate-release-versions.py'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/release.yml'
+            gate_scripts:
+              - 'crates/**/Cargo.toml'
+              - 'scripts/local-gate.sh'
+              - 'scripts/test_local_gate.py'
+              - '.order-up.toml'
+              - '.github/workflows/ci.yml'
+
+  gate-scripts:
+    name: Gate Script Tests
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.gate_scripts == 'true'
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: bash -n scripts/local-gate.sh
+      - run: shellcheck -x scripts/local-gate.sh
+      - run: python3 -B -m unittest discover -s scripts -p 'test_local_gate.py' -v
+
   release-metadata:
     name: Release Metadata
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.release_meta == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: python3 scripts/validate-release-versions.py
@@ -29,6 +132,8 @@ jobs:
   ui-unit:
     name: UI Unit Tests
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.ui_unit == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -44,6 +149,8 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -59,6 +166,8 @@ jobs:
   machete:
     name: Machete
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -73,10 +182,28 @@ jobs:
       - name: Check for unused deps
         run: cargo machete --with-metadata
 
+  # Nix flake evaluation check (no full build; full flake check runs in nix.yml)
+  nix-eval:
+    name: Nix Eval
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.nix == 'true'
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@c8249a3f7a40404c74628cf4686960563414c544 # main
+
+      - name: Evaluate flake outputs
+        run: nix flake check --no-build --no-update-lock-file --option lazy-trees false
+
   # Build (needs Nix for DuckDB)
   build:
     name: Build
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.e2e == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -99,6 +226,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Upload binaries for e2e tests
+        if: needs.changes.outputs.e2e == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: noaa-oracle-binaries
@@ -113,6 +241,8 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -131,6 +261,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -162,8 +294,14 @@ jobs:
     name: UI Tests
     # Playwright's browsers do not support ubuntu-latest's 26.04 image yet.
     runs-on: ubuntu-24.04
-    needs: [build]
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip-e2e')"
+    needs: [changes, build, ui-unit]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.e2e == 'true' &&
+      needs.build.result == 'success' &&
+      (needs.ui-unit.result == 'success' || needs.ui-unit.result == 'skipped') &&
+      !contains(github.event.pull_request.labels.*.name, 'skip-e2e')
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -264,7 +402,7 @@ jobs:
           echo "DuckDB library at: $DUCKDB_PATH"
           ls -la "$DUCKDB_PATH/lib/"
           echo "duckdb_path=$DUCKDB_PATH" >> $GITHUB_OUTPUT
-          
+
           # Get stdenv cc lib path for libstdc++
           STDENV_PATH=$(nix build nixpkgs#stdenv.cc.cc.lib --print-out-paths)
           echo "stdenv cc lib at: $STDENV_PATH"
@@ -328,3 +466,42 @@ jobs:
             e2e/test-results/
             /tmp/oracle.log
           retention-days: 7
+
+  # Single always-run aggregator (unless cancelled) so branch protection can require
+  # one check without stalling when conditional jobs are cleanly skipped.
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs:
+      - changes
+      - gate-scripts
+      - ui-unit
+      - release-metadata
+      - fmt
+      - machete
+      - nix-eval
+      - build
+      - clippy
+      - test
+      - ui-test
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Verify all CI jobs passed or were cleanly skipped
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          bad = []
+          for job, info in sorted(needs.items()):
+              result = info.get("result")
+              print(f"{job}: {result}")
+              allowed = ("success",) if job == "changes" else ("success", "skipped")
+              if result not in allowed:
+                  bad.append(f"{job}={result}")
+          if bad:
+              print("CI gate failed:", ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY
