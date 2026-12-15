@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const script = path.resolve(
   __dirname,
-  "../../crates/oracle/src/templates/fragments/weather/weather.js",
+  "../../crates/oracle-web/src/templates/fragments/weather/weather.js",
 );
 
 function load() {

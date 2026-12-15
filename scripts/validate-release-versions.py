@@ -10,7 +10,7 @@ if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     raise SystemExit("Release version must have the form MAJOR.MINOR.PATCH")
 workspace = tomllib.loads(Path("Cargo.toml").read_text())
 versions = {"workspace": workspace["workspace"]["package"]["version"]}
-packages = ("daemon", "noaa-oracle-core", "oracle")
+packages = ("daemon", "noaa-oracle-core", "oracle", "oracle-weather", "oracle-web")
 locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
 for name in packages:
     matches = [package for package in locked if package["name"] == name]

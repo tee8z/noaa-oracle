@@ -28,7 +28,7 @@
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
         # DuckDB library version. Keep in step with the `duckdb` crate in
-        # crates/oracle/Cargo.toml: duckdb-rs 1.MMmmpp.x binds DuckDB MM.mm.pp.
+        # crates/oracle-weather/Cargo.toml: duckdb-rs 1.MMmmpp.x binds DuckDB MM.mm.pp.
         duckdbVersion = "1.5.5";
 
         # Architecture-specific DuckDB download

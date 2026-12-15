@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const script = path.resolve(
   __dirname,
-  "../../crates/oracle/src/templates/components/load_error/load_error.js",
+  "../../crates/oracle-web/src/templates/components/load_error/load_error.js",
 );
 
 function element(tag) {

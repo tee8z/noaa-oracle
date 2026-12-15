@@ -1408,37 +1408,7 @@ impl std::fmt::Display for ScoringField {
     }
 }
 
-/// A prediction relative to the baseline. Serialized as `Over`, `Par`,
-/// `Under` on the wire and `over`, `par`, `under` in storage.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
-pub enum ValueOptions {
-    Over,
-    /// Matches the baseline within the metric's par rule
-    Par,
-    Under,
-}
-
-impl ValueOptions {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Over => "over",
-            Self::Par => "par",
-            Self::Under => "under",
-        }
-    }
-
-    pub fn from_storage(value: &str) -> Option<Self> {
-        [Self::Over, Self::Par, Self::Under]
-            .into_iter()
-            .find(|option| option.as_str() == value)
-    }
-}
-
-impl std::fmt::Display for ValueOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use oracle_weather::scoring::ValueOptions;
 
 #[cfg(test)]
 mod tests {

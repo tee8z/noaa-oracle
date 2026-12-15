@@ -77,12 +77,6 @@ pub fn current<T>(f: impl FnOnce(&RequestContext) -> T) -> Option<T> {
     CURRENT.try_with(f).ok()
 }
 
-/// Runs `future` as if it handled a request with `context`.
-#[cfg(test)]
-pub(crate) async fn scope<F: Future>(context: RequestContext, future: F) -> F::Output {
-    CURRENT.scope(context, future).await
-}
-
 /// The id of the request being handled, if any.
 pub fn current_rid() -> Option<String> {
     current(|context| context.rid.clone())
@@ -284,7 +278,16 @@ pub async fn request_context(
         .map_or_else(|| path.clone(), |matched| matched.as_str().to_owned());
     let user = context.user.clone();
     let line_context = context.clone();
-    let mut response = CURRENT.scope(context, next.run(request)).await;
+    let page_context = oracle_web::page_context::PageContext {
+        rid: context.rid.clone(),
+        telemetry: context.telemetry,
+    };
+    let mut response = CURRENT
+        .scope(
+            context,
+            oracle_web::page_context::scope(page_context, next.run(request)),
+        )
+        .await;
     if let Ok(value) = HeaderValue::from_str(&line_context.rid) {
         response.headers_mut().insert(REQUEST_ID, value);
     }
