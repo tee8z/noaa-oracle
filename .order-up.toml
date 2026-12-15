@@ -5,6 +5,9 @@ version = 2
 
 [scope]
 cargo_workspace = true
+# Catch workspace library pub items left with no non-test caller by a scoped PR (LAB-172 / LAB-183).
+dead_dependency_items = "fail"
+dead_dependency_items_scheduled = "warn"
 # Explicit root-anchored non-code paths; AGENTS.md / **/AGENTS.md (including
 # docs/AGENTS.md) are protected and escalated in escalate_all so they never skip.
 ignore = [
