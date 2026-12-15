@@ -211,7 +211,7 @@ pub fn event_detail_content(
                                 "Showdown: one of Over, Par, and Under happens for each pick; a right pick earns 10.0–15.0 points by margin or bullseye closeness, with one 2× Captain pick per entry."
                             }
                             ScoringRules::Streak => {
-                                "Streak: multi-round weekly survival against per-round calibrated lines (Not Under / Not Over); longest streak broken by cumulative margin wins."
+                                "Weekly Survivor Pool: one pick each round on one forecast. Warmer wins if the reading is not under the round's band and Cooler if it is not over it, so both win inside the band. A wrong pick costs a strike, or resets the streak in a Streak Reset season, and a missed round puts the entry out. Entries still in rank first, then by their best run of right picks, then by cumulative margin."
                             }
                             ScoringRules::Lines => {
                                 "Lines: one of Over, Par, and Under happens for each pick; a right pick earns "
