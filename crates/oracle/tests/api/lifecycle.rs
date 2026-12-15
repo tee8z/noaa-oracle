@@ -1838,16 +1838,63 @@ async fn streak_event_lifecycle_weekly_picks_missed_pick_and_early_attestation()
     assert_eq!(event.scoring_rules, ScoringRules::Streak);
     assert_eq!(event.streak.unwrap().total_rounds, 4);
 
-    // Entries register without upfront picks (upfront picks are rejected).
+    // Register two opening picks and a legacy entry without a pick.
     let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
     let entries: Vec<Value> = ids
         .iter()
         .map(|id| json!({"id": id, "event_id": event.id}))
         .collect();
+    let first = json!({"entry_id": ids[0], "target": "KORD", "metric": "temp_high", "prediction": "not_over"});
+    let second = json!({"entry_id": ids[1], "target": "KSAW", "metric": "wind_speed", "prediction": "not_under"});
+    let roster =
+        |picks: Value| json!({"event_id":event.id, "entries":entries, "opening_picks":picks});
+    for invalid in [
+        json!([first, first]),
+        json!([first,{"entry_id":Uuid::now_v7(),"target":"KORD","metric":"temp_high","prediction":"not_under"}]),
+        json!([first,{"entry_id":ids[1],"target":"BAD","metric":"temp_high","prediction":"not_over"}]),
+    ] {
+        let (status, _) = test_app.submit_entries(event.id, roster(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // A delayed roster must not seed picks at or after the first lock.
+    test_app.clock.set(start + Duration::days(6));
+    let (status, _) = test_app
+        .submit_entries(event.id, roster(json!([first])))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    test_app.clock.set(now);
     let (status, body) = test_app
-        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .submit_entries(event.id, roster(json!([first, second])))
         .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let path = format!("/oracle/events/{}/rounds", event.id);
+    let public: EventRoundsResponse = test_app.get_json(&path).await;
+    assert!(public.rounds[0].picks.is_empty());
+    assert!(!public.rounds[0].lines.is_empty());
+    let (status, other) = test_app
+        .send(signed(
+            Method::GET,
+            &path,
+            vec![],
+            &test_app.other_coordinator,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let other: EventRoundsResponse = serde_json::from_slice(&other).unwrap();
+    assert!(other.rounds[0].picks.is_empty());
+    let (status, body) = test_app
+        .send(signed(Method::GET, &path, vec![], &test_app.coordinator))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let private: EventRoundsResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(private.rounds[0].picks.len(), 2);
+    assert!(
+        private.rounds[0]
+            .picks
+            .iter()
+            .any(|p| p.entry_id == ids[0] && p.prediction == StreakPrediction::NotOver)
+    );
 
     // Signed statement commits to `Terms::Streak`.
     let loaded = fetch(&test_app, event.id).await;
@@ -1867,13 +1914,13 @@ async fn streak_event_lifecycle_weekly_picks_missed_pick_and_early_attestation()
     assert_eq!(rounds.rounds.len(), 4);
     assert!(!rounds.rounds[0].lines.is_empty());
 
-    // Submit Round 1 picks (KORD temp_high miss = +5, band [-1.5, 1.5]):
+    assert!(rounds.rounds[0].picks.is_empty());
+    // Edit the first pick, keep the second and submit the legacy entry’s first pick.
     // Entry 0: KORD temp_high NotUnder -> WIN (+50 margin)
     // Entry 1: KSAW wind_speed NotUnder (miss = +3, band [-1.5, 1.5]) -> WIN (+38 margin)
     // Entry 2: KORD temp_high NotOver (miss = +5 > 1.5) -> LOSS (eliminated!)
     for (entry_id, target, metric, pred) in [
         (ids[0], "KORD", "temp_high", StreakPrediction::NotUnder),
-        (ids[1], "KSAW", "wind_speed", StreakPrediction::NotUnder),
         (ids[2], "KORD", "temp_high", StreakPrediction::NotOver),
     ] {
         let pick_body = serde_json::to_vec(&json!({

@@ -224,8 +224,10 @@ pub enum EntryRejection {
     },
     #[error("entry {0} must mark captain on `picks` or `captain`, not both")]
     CaptainFormat(Uuid),
-    #[error("streak entry {0} must not include upfront picks; submit picks per round")]
+    #[error("streak entry {0} cannot use standard picks or captains")]
     StreakUpfrontPicksNotAllowed(Uuid),
+    #[error("invalid or duplicate Round 1 choice for entry {0}")]
+    InvalidOpeningPick(Uuid),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1248,6 +1250,10 @@ fn weather_from_readings(
 pub struct AddEventEntries {
     pub event_id: Uuid,
     pub entries: Vec<AddEventEntry>,
+    /// Optional Round 1 choices, applied atomically with the Streak roster.
+    /// Older clients submit their picks after kickoff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_picks: Vec<SubmitStreakPick>,
 }
 
 /// Identifies the entry's 2× Captain pick when submitting `expected_observations`.

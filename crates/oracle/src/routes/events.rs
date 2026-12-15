@@ -378,7 +378,7 @@ pub async fn add_event_entries(
     }
     state
         .oracle
-        .add_event_entries(signed.pubkey, event_id, body.entries)
+        .register_entries(signed.pubkey, event_id, body.entries, body.opening_picks)
         .await
         .map(Json)
         .into_response()
@@ -413,15 +413,30 @@ pub async fn get_event_entry(
         ("event_id" = Uuid, Path, description = "ID of a Streak event"),
     ),
     responses(
-        (status = OK, description = "Round schedule, frozen lines, picks, readings, and standings", body = EventRoundsResponse),
+        (status = OK, description = "Round schedule, frozen lines, readings and standings. Only the signing coordinator sees picks before lock.", body = EventRoundsResponse),
         (status = BAD_REQUEST, description = "Event is not a streak event", body = ErrorBody),
         (status = NOT_FOUND, description = "Event not found", body = ErrorBody),
     ))]
 pub async fn get_event_rounds(
     State(state): State<Arc<AppState>>,
     Path(event_id): Path<Uuid>,
-) -> Result<Json<EventRoundsResponse>, Error> {
-    state.oracle.get_event_rounds(event_id).await.map(Json)
+    auth: Result<SignedCoordinator, crate::auth::AuthError>,
+) -> Response {
+    let viewer = match auth {
+        Ok(SignedCoordinator(signed)) => Some(signed.pubkey),
+        Err(crate::auth::AuthError::Missing) => None,
+        Err(error) => return error.into_response(),
+    };
+    let result = state
+        .oracle
+        .get_event_rounds_for(event_id, viewer)
+        .await
+        .map(Json);
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        result,
+    )
+        .into_response()
 }
 
 #[utoipa::path(

@@ -386,10 +386,18 @@ impl Database {
         event_id: Uuid,
         coordinator_pubkey: String,
         entries: Vec<Entry>,
+        opening_picks: Vec<SubmitStreakPick>,
         clock: crate::oracle::Clock,
     ) -> Result<SubmitEntriesOutcome, WriteError> {
         self.events
-            .submit_event_entries(conn, event_id, &coordinator_pubkey, (clock)(), &entries)
+            .submit_event_entries(
+                conn,
+                event_id,
+                &coordinator_pubkey,
+                (clock)(),
+                &entries,
+                &opening_picks,
+            )
             .await
     }
 
