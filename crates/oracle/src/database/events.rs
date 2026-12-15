@@ -427,6 +427,7 @@ impl EventStore {
         coordinator_pubkey: &str,
         now: OffsetDateTime,
         entries: &[Entry],
+        opening_picks: &[SubmitStreakPick],
     ) -> Result<SubmitEntriesOutcome, sqlx::Error> {
         let row = sqlx::query(
             "SELECT coordinator_pubkey, end_observation_date, total_allowed_entries,
@@ -456,11 +457,40 @@ impl EventStore {
         if usize::try_from(total_allowed_entries).ok() != Some(entries.len()) {
             return Ok(SubmitEntriesOutcome::Closed);
         }
-        if self.add_event_entries(conn, event_id, entries).await? {
-            Ok(SubmitEntriesOutcome::Added)
-        } else {
-            Ok(SubmitEntriesOutcome::AlreadySubmitted)
+        // The opening band was frozen at event creation. Recheck the deadline
+        // inside the writer, before inserting even one participant.
+        if !opening_picks.is_empty() {
+            let lock = sqlx::query_scalar::<_, i64>(
+                "SELECT start_observation_date FROM event_rounds
+                 WHERE event_id = ? AND round_number = 1 AND settled_at IS NULL",
+            )
+            .bind(event_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if lock.is_none_or(|at| now.unix_timestamp() >= at) {
+                return Ok(SubmitEntriesOutcome::Closed);
+            }
         }
+        if !self.add_event_entries(conn, event_id, entries).await? {
+            // Retrying a registration must never overwrite a later weekly edit.
+            return Ok(SubmitEntriesOutcome::AlreadySubmitted);
+        }
+        for pick in opening_picks {
+            sqlx::query(
+                "INSERT INTO round_picks
+                    (event_id, round_number, entry_id, target, metric, prediction, submitted_at, outcome, margin_tenths)
+                 VALUES (?, 1, ?, ?, ?, ?, ?, 'pending', 0)",
+            )
+            .bind(event_id.to_string())
+            .bind(pick.entry_id.to_string())
+            .bind(&pick.target)
+            .bind(&pick.metric)
+            .bind(pick.prediction.as_str())
+            .bind(now.unix_timestamp())
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(SubmitEntriesOutcome::Added)
     }
 
     pub(super) async fn add_event_entries(

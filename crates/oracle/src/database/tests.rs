@@ -1295,6 +1295,7 @@ async fn retry_backoff_lease_epoch_ms_recent_publications_and_event_store_guards
                 entry(attested_event.id, "KORD"),
                 entry(attested_event.id, "KSAW"),
             ],
+            vec![],
             early_clock.clone(),
         ))
         .await
@@ -1316,6 +1317,7 @@ async fn retry_backoff_lease_epoch_ms_recent_publications_and_event_store_guards
                 entry(settled_empty.id, "KORD"),
                 entry(settled_empty.id, "KSAW"),
             ],
+            vec![],
             early_clock.clone(),
         ))
         .await
@@ -1331,6 +1333,7 @@ async fn retry_backoff_lease_epoch_ms_recent_publications_and_event_store_guards
             past_end.id,
             past_end.coordinator_pubkey.clone(),
             vec![entry(past_end.id, "KORD"), entry(past_end.id, "KSAW")],
+            vec![],
             late_clock,
         ))
         .await

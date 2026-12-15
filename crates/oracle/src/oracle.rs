@@ -701,6 +701,17 @@ impl Oracle {
         event_id: Uuid,
         entries: Vec<AddEventEntry>,
     ) -> Result<Vec<WeatherEntry>, Error> {
+        self.register_entries(coordinator, event_id, entries, vec![])
+            .await
+    }
+
+    pub(crate) async fn register_entries(
+        &self,
+        coordinator: NostrPublicKey,
+        event_id: Uuid,
+        entries: Vec<AddEventEntry>,
+        opening_picks: Vec<SubmitStreakPick>,
+    ) -> Result<Vec<WeatherEntry>, Error> {
         let event = self
             .db
             .get_event(event_id)
@@ -711,9 +722,26 @@ impl Oracle {
             return Err(Error::WrongCoordinator(event_id));
         }
         let entries = validate_entries(&event, entries, self.now())?;
+        let mut picked = HashSet::new();
+        for pick in &opening_picks {
+            if !event.scoring_rules.is_streak()
+                || !picked.insert(pick.entry_id)
+                || !entries.iter().any(|entry| entry.id == pick.entry_id)
+                || !event.locations.contains(&pick.target)
+                || !event.metrics.contains(&pick.metric)
+            {
+                return Err(EntryRejection::InvalidOpeningPick(pick.entry_id).into());
+            }
+        }
         match self
             .db
-            .submit_event_entries(event_id, coordinator, entries.clone(), self.clock.clone())
+            .submit_event_entries(
+                event_id,
+                coordinator,
+                entries.clone(),
+                opening_picks,
+                self.clock.clone(),
+            )
             .await?
         {
             crate::database::SubmitEntriesOutcome::Added => {
@@ -750,6 +778,14 @@ impl Oracle {
     /// Returns the full multi-round schedule, frozen per-round lines, picks,
     /// readings, and player standings for a Streak event.
     pub async fn get_event_rounds(&self, event_id: Uuid) -> Result<EventRoundsResponse, Error> {
+        self.get_event_rounds_for(event_id, None).await
+    }
+
+    pub(crate) async fn get_event_rounds_for(
+        &self,
+        event_id: Uuid,
+        viewer: Option<NostrPublicKey>,
+    ) -> Result<EventRoundsResponse, Error> {
         let event = self
             .db
             .get_event(event_id)
@@ -775,7 +811,18 @@ impl Oracle {
                 }
             }
         }
+        let owner = viewer.is_some_and(|key| {
+            let Ok(npub) = key.to_bech32();
+            npub == event.coordinator_pubkey
+        });
         let mut picks_by_round = self.db.round_picks(event_id).await?;
+        if !owner {
+            for round in &rounds {
+                if now < round.start_observation_date {
+                    picks_by_round.remove(&round.round_number);
+                }
+            }
+        }
         let mut readings_by_round = self.db.round_readings(event_id).await?;
         let standings = self.db.streak_standings(event_id).await?;
         let current_round = if event.attestation.is_some() {
