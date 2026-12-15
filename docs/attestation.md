@@ -217,7 +217,7 @@ calibrated lines when it opens. Under `"pick_mode": "avoid_tail"`, players pick
 `0..=50`-tenth cumulative margin tiebreaker on each win. Missing a pick
 eliminates the entry; losses either eliminate after `strikes_allowed` strikes
 (`1` = sudden-death Survivor, `2` = 1-mulligan) or reset `current_streak` to `0`
-(`0` = ESPN Streak Reset). Station outages past the 12-hour round grace resolve
+(`0` = Streak Reset). Station outages past the 12-hour round grace resolve
 as a `push` (survive, no strike). Survivor seasons attest early as soon as
 `<= 1` entrant remains alive.
 
