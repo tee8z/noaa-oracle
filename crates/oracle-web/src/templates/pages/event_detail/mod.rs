@@ -207,6 +207,7 @@ pub fn event_detail_content(
                     dt { "Scoring" }
                     dd {
                         @match event.scoring_rules {
+                            ScoringRules::ShowdownAdjusted => { "Ranked by percentage of available Showdown points, including the double-weight Captain. Unverified picks at one station may be voided when four stations are complete." }
                             ScoringRules::Showdown => {
                                 "Showdown: one of Over, Par, and Under happens for each pick; a right pick earns 10.0–15.0 points by margin or bullseye closeness, with one 2× Captain pick per entry."
                             }
@@ -574,7 +575,11 @@ fn points(entry: &EventEntryView, scoring_rules: ScoringRules) -> Option<String>
     match (entry.base_score, entry.score) {
         (Some(points), _) => {
             let formatted = scoring_rules.format_points(points.max(0) as u64);
-            Some(format!("{formatted} pts"))
+            Some(if scoring_rules == ScoringRules::ShowdownAdjusted {
+                formatted
+            } else {
+                format!("{formatted} pts")
+            })
         }
         (None, Some(score)) => Some(score.to_string()),
         (None, None) => None,

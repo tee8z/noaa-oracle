@@ -58,6 +58,8 @@ uuid = { version = "1.26", features = ["v7", "serde"] }
 itertools = "0.15"
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+futures = { workspace = true, features = ["async-await"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
