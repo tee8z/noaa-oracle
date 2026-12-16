@@ -1732,6 +1732,75 @@ async fn showdown_event_scores_granular_tenths_and_doubles_captain() {
     assert_attests(&test_app, &signed, &[2]);
 }
 
+/// The first entry loses its Captain and two ordinary picks with one station.
+/// Its six perfect surviving picks beat the second entry's higher raw total.
+#[tokio::test]
+async fn adjusted_showdown_attests_the_winner_by_surviving_points() {
+    use oracle::scoring::ScoringRules;
+    let locations = ["KORD", "KSAW", "KJXN", "KARB", "KMTO"];
+    let metrics = ["temp_high", "temp_low", "wind_speed"];
+    let mut weather = MockWeatherAccess::new();
+    set_forecasts(&mut weather, |request, stations| {
+        let values = stations
+            .iter()
+            .map(|s| (s.as_str(), 70, 50, 10))
+            .collect::<Vec<_>>();
+        Ok(forecasts_in_window(request, &values))
+    });
+    set_observations(&mut weather, |_, stations| {
+        Ok(stations
+            .iter()
+            .filter(|s| s.as_str() != "KORD")
+            .map(|s| observation(s, 70.0, 50.0, 10))
+            .collect())
+    });
+    let app = spawn_app(Arc::new(weather)).await;
+    let now = app.clock.now();
+    let fits = metrics
+        .iter()
+        .map(|m| fitted_line(now, "", m, -1.5, 1.5))
+        .collect();
+    app.state
+        .database
+        .replace_line_fits("noaa_weather", 24, fits)
+        .await
+        .unwrap();
+    let create = oracle::CreateEvent {
+        locations: locations.map(String::from).to_vec(),
+        total_allowed_entries: 2,
+        number_of_values_per_entry: 9,
+        scoring_rules: Some(ScoringRules::ShowdownAdjusted),
+        ..event_at(now)
+    };
+    let (status, body) = app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+    let entries = [0, 1].map(|start| {
+        let mut picks = Vec::new();
+        for station in &locations[start..start + 3] {
+            for metric in metrics {
+                picks.push(pick(station, metric, "Par"));
+            }
+        }
+        picks[0]["captain"] = json!(true);
+        if start == 1 {
+            picks[1]["prediction"] = json!("Over");
+        }
+        json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": picks})
+    });
+    let (status, body) = app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    app.clock.set(event.signing_date);
+    app.run_etl().await;
+    let signed = fetch(&app, event.id).await;
+    assert_eq!(signed.status, EventStatus::Signed);
+    assert_eq!(signed.entries[0].base_score, Some(378000));
+    assert_eq!(signed.entries[1].base_score, Some(340200));
+    assert_attests(&app, &signed, &[0]);
+}
+
 /// Without a fitted line, and no pooled one, a `lines` event is refused
 /// rather than scored some other way.
 #[tokio::test]

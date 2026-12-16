@@ -205,6 +205,16 @@ An outage-decided pair of a `showdown` event settles only once its partial
 extreme already lies past `lower − 4 × half` (lows) or `upper + 4 × half`
 (highs and wind), where the `+5.0` bonus is already locked at the cap.
 
+**Adjusted Showdown** (`"scoring_rules": "showdown_adjusted"`) uses five stations,
+three enabled metrics, and exactly nine picks including one double-weight Captain.
+Scoring uses the same frozen lines and per-pick points as Showdown. Four stations
+must have verified readings for every enabled metric. At the fifth station,
+unverified station/metric pairs are void for every entry. The oracle ranks entries
+by earned points divided by their remaining possible points. A surviving ordinary
+pick has a maximum of 15 points and a surviving Captain has a maximum of 30.
+At least six picks must survive for every entry. Rankings use exact fractions
+before the usual entry-ID tiebreak. General source failures block settlement.
+
 **Streak** (`"scoring_rules": "streak"`): multi-round weekly Streak / Survivor
 competition configured by `streak` (`total_rounds`, `round_interval_secs`,
 `observation_window_secs`, `strikes_allowed`, `pick_mode`). Entries are
@@ -379,7 +389,7 @@ messages. The Rust type `oracle::statement::Statement` does this with
 ## Attestation
 
 After the signing date, the oracle rereads validated forecasts and observations.
-The source must prove collection coverage for every station across the event window.
+For strict single-round events, the source must prove collection coverage for every station across the event window. Adjusted Showdown applies its announced four-station minimum.
 Missing, rejected, unverified, or incomplete readings block signing before saved readings or scores change.
 Every enabled target and metric must have exactly one finite baseline and observation.
 

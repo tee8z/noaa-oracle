@@ -109,6 +109,8 @@ pub struct CreateEvent {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventRejection {
+    #[error("adjusted Showdown requires five stations, three metrics, and nine picks per entry")]
+    AdjustedFormat,
     #[error("event id {0} is not a UUIDv7")]
     NotUuidV7(Uuid),
     #[error("unknown source {0:?}; see GET /oracle/sources")]
@@ -175,6 +177,8 @@ pub enum EventRejection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EntryRejection {
+    #[error("adjusted Showdown entry {0} must contain exactly nine picks")]
+    AdjustedPickCount(Uuid),
     #[error("entry id {0} is not a UUIDv7")]
     NotUuidV7(Uuid),
     #[error("entry {entry} belongs to event {actual}, not {expected}")]
@@ -440,6 +444,15 @@ impl NewEvent {
         }
         if event.lines_from_event.is_some() && !scoring_rules.uses_lines() {
             return Err(EventRejection::LinesFromEventNeedsLines);
+        }
+        if scoring_rules == ScoringRules::ShowdownAdjusted
+            && (
+                event.locations.len(),
+                metrics.len(),
+                event.number_of_values_per_entry,
+            ) != (5, 3, 9)
+        {
+            return Err(EventRejection::AdjustedFormat);
         }
         let max_values = event.locations.len() * metrics.len();
         if !(1..=max_values).contains(&event.number_of_values_per_entry) {
@@ -759,6 +772,9 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
             });
         }
     }
+    if event.scoring_rules == ScoringRules::ShowdownAdjusted && picks.len() != 9 {
+        return Err(EntryRejection::AdjustedPickCount(entry.id));
+    }
     if picks.is_empty() || picks.len() > event.number_of_values_per_entry {
         return Err(EntryRejection::PickCount(
             entry.id,
@@ -783,7 +799,7 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
     }
     let captains = picks.iter().filter(|pick| pick.captain).count();
     match event.scoring_rules {
-        ScoringRules::Showdown => match captains {
+        ScoringRules::Showdown | ScoringRules::ShowdownAdjusted => match captains {
             0 => return Err(EntryRejection::MissingCaptain(entry.id)),
             1 => {}
             _ => return Err(EntryRejection::MultipleCaptains(entry.id)),

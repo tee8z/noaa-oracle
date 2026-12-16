@@ -108,6 +108,8 @@ pub enum ScoringRules {
     /// past the cut or Par bullseye closeness, and each entry stars one 2×
     /// Captain pick.
     Showdown,
+    /// Nine picks across five stations, ranked by fraction of surviving points.
+    ShowdownAdjusted,
     /// Multi-round weekly Streak / Survivor against per-round frozen lines:
     /// surviving players submit 1 pick per round; longest streak (with
     /// cumulative margin-of-victory tiebreaker) wins the pool.
@@ -120,19 +122,29 @@ impl ScoringRules {
             Self::Fixed => "fixed",
             Self::Lines => "lines",
             Self::Showdown => "showdown",
+            Self::ShowdownAdjusted => "showdown_adjusted",
             Self::Streak => "streak",
         }
     }
 
     pub fn from_storage(value: &str) -> Option<Self> {
-        [Self::Fixed, Self::Lines, Self::Showdown, Self::Streak]
-            .into_iter()
-            .find(|rules| rules.as_str() == value)
+        [
+            Self::Fixed,
+            Self::Lines,
+            Self::Showdown,
+            Self::ShowdownAdjusted,
+            Self::Streak,
+        ]
+        .into_iter()
+        .find(|rules| rules.as_str() == value)
     }
 
     /// Whether this scoring rule freezes and scores against per-target lines.
     pub fn uses_lines(self) -> bool {
-        matches!(self, Self::Lines | Self::Showdown | Self::Streak)
+        matches!(
+            self,
+            Self::Lines | Self::Showdown | Self::ShowdownAdjusted | Self::Streak
+        )
     }
 
     /// Whether this scoring rule runs multi-round weekly Streak / Survivor picks.
@@ -144,6 +156,7 @@ impl ScoringRules {
     /// `50` otherwise).
     pub fn format_points(self, base_score: u64) -> String {
         match self {
+            Self::ShowdownAdjusted => format!("{:.2}%", base_score as f64 / 3780.0),
             Self::Showdown => format!("{}.{}", base_score / 10, base_score % 10),
             Self::Streak => {
                 let packed = base_score % STREAK_ALIVE_BONUS;
@@ -636,6 +649,22 @@ pub fn base_score(
         .sum()
 }
 
+/// Exact adjusted Showdown rank for a nine-pick entry with at most three
+/// void picks. A surviving Captain contributes two units of possible points.
+/// 2520 is divisible by every possible surviving weight (6 through 10),
+/// so equal fractions tie and close fractions retain their ordering.
+pub fn adjusted_showdown_rank(
+    earned_tenths: u64,
+    surviving_picks: usize,
+    captain_survived: bool,
+) -> Option<u64> {
+    if !(6..=9).contains(&surviving_picks) {
+        return None;
+    }
+    let weight = surviving_picks as u64 + u64::from(captain_survived);
+    (earned_tenths <= 150 * weight).then(|| earned_tenths * (2520 / weight))
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("entry {0} is not a UUIDv7")]
 pub struct NotUuidV7(pub Uuid);
@@ -725,6 +754,17 @@ mod tests {
             millis / 1000,
             (millis % 1000) as u32 * 1_000_000,
         ))
+    }
+
+    #[test]
+    fn adjusted_showdown_compares_surviving_weight_exactly() {
+        let ordinary_void = adjusted_showdown_rank(675, 8, true);
+        let captain_void = adjusted_showdown_rank(600, 8, false);
+        assert_eq!(ordinary_void, captain_void);
+        assert!(adjusted_showdown_rank(601, 8, false) > ordinary_void);
+        assert_eq!(adjusted_showdown_rank(0, 6, false), Some(0));
+        assert_eq!(adjusted_showdown_rank(0, 5, true), None);
+        assert_eq!(adjusted_showdown_rank(901, 6, false), None);
     }
 
     #[test]

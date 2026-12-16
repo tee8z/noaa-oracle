@@ -1344,7 +1344,7 @@ impl Oracle {
                         }
                     })
                     .collect(),
-                ScoringRules::Showdown => lines
+                ScoringRules::Showdown | ScoringRules::ShowdownAdjusted => lines
                     .iter()
                     .map(|line| {
                         let (lower, upper) = scoring::showdown_settled_cuts(line.band());
@@ -1358,17 +1358,21 @@ impl Oracle {
                     .collect(),
                 ScoringRules::Fixed | ScoringRules::Streak => Vec::new(),
             };
-            let readings = source
-                .settlement_readings_with_lines(
-                    window,
-                    &event.locations,
-                    event.signing_date,
-                    &event.metrics,
-                    &cuts,
-                )
-                .await?;
-            validate_settlement_readings(event, &readings)?;
-            readings
+            if event.scoring_rules == ScoringRules::ShowdownAdjusted {
+                adjusted_readings(source.as_ref(), event, window, &cuts).await?
+            } else {
+                let readings = source
+                    .settlement_readings_with_lines(
+                        window,
+                        &event.locations,
+                        event.signing_date,
+                        &event.metrics,
+                        &cuts,
+                    )
+                    .await?;
+                validate_settlement_readings(event, &readings)?;
+                readings
+            }
         } else {
             source.readings(window, &event.locations).await?
         };
@@ -1386,7 +1390,7 @@ impl Oracle {
                 .iter()
                 .find(|line| line.target == target && line.metric == metric)
                 .map(|line| PickRule::Line(line.band())),
-            ScoringRules::Showdown => lines
+            ScoringRules::Showdown | ScoringRules::ShowdownAdjusted => lines
                 .iter()
                 .find(|line| line.target == target && line.metric == metric)
                 .map(|line| PickRule::Showdown(line.band())),
@@ -1396,13 +1400,34 @@ impl Oracle {
             .iter()
             .map(|entry| {
                 let base_score = scoring::base_score(&entry.picks, &readings, &event.metrics, rule);
+                let base_score = if event.scoring_rules == ScoringRules::ShowdownAdjusted {
+                    let available = |p: &&scoring::Pick| {
+                        readings.iter().any(|r| {
+                            r.target == p.target
+                                && r.metric == p.metric
+                                && r.observed.is_some_and(f64::is_finite)
+                                && r.baseline.is_some_and(f64::is_finite)
+                        })
+                    };
+                    let surviving = entry.picks.iter().filter(available).count();
+                    let captain = entry.picks.iter().filter(available).any(|p| p.captain);
+                    let rank = scoring::adjusted_showdown_rank(base_score, surviving, captain);
+                    if signing_due && rank.is_none() {
+                        return Err(Error::Source(SourceError::SettlementBlocked(
+                            "fewer than six verified picks or invalid score".into(),
+                        )));
+                    }
+                    rank.unwrap_or(0)
+                } else {
+                    base_score
+                };
                 Ok(Scored {
                     id: entry.id,
                     base_score,
                     total_score: scoring::total_score(entry.id, base_score)?,
                 })
             })
-            .collect::<Result<Vec<Scored>, NotUuidV7>>()?;
+            .collect::<Result<Vec<Scored>, Error>>()?;
         if signing_due && !scored.is_empty() {
             return self.attest(event, &scored, readings).await;
         }
@@ -1809,6 +1834,85 @@ fn validate_lines(event: &EventRecord, lines: &[Line]) -> Result<(), SourceError
 
 /// Every enabled pair must occur exactly once with finite values. An absent
 /// station, forecast, metric, or duplicate cannot become an all-zero refund.
+async fn adjusted_readings(
+    source: &dyn OutcomeSource,
+    event: &EventRecord,
+    window: ObservationWindow,
+    cuts: &[LineCuts],
+) -> Result<Vec<Reading>, SourceError> {
+    match source
+        .settlement_readings_with_lines(
+            window,
+            &event.locations,
+            event.signing_date,
+            &event.metrics,
+            cuts,
+        )
+        .await
+    {
+        Ok(rows) if validate_settlement_readings(event, &rows).is_ok() => return Ok(rows),
+        Ok(_)
+        | Err(
+            SourceError::Coverage(_)
+            | SourceError::DataQuality { .. }
+            | SourceError::BaselineUnavailable(_),
+        ) => {}
+        Err(other) => return Err(other),
+    }
+    let mut verified = Vec::new();
+    let mut incomplete_stations = 0;
+    for target in &event.locations {
+        let mut complete = true;
+        for metric in &event.metrics {
+            let result = source
+                .settlement_readings_with_lines(
+                    window,
+                    std::slice::from_ref(target),
+                    event.signing_date,
+                    std::slice::from_ref(metric),
+                    cuts,
+                )
+                .await;
+            match result {
+                Ok(rows) => {
+                    let mut pair = rows
+                        .into_iter()
+                        .filter(|r| &r.target == target && &r.metric == metric);
+                    match (pair.next(), pair.next()) {
+                        (Some(r), None)
+                            if r.observed.is_some_and(f64::is_finite)
+                                && r.baseline.is_some_and(f64::is_finite) =>
+                        {
+                            verified.push(r)
+                        }
+                        (_, Some(_)) => {
+                            return Err(SourceError::SettlementBlocked(format!(
+                                "duplicate reading for {target}/{metric}"
+                            )));
+                        }
+                        _ => complete = false,
+                    }
+                }
+                Err(
+                    SourceError::Coverage(_)
+                    | SourceError::DataQuality { .. }
+                    | SourceError::BaselineUnavailable(_),
+                ) => complete = false,
+                Err(other) => return Err(other),
+            }
+        }
+        if !complete {
+            incomplete_stations += 1;
+            if incomplete_stations > 1 {
+                return Err(SourceError::SettlementBlocked(
+                    "adjusted Showdown requires four complete stations".into(),
+                ));
+            }
+        }
+    }
+    Ok(verified)
+}
+
 fn validate_settlement_readings(
     event: &EventRecord,
     readings: &[Reading],
@@ -2161,6 +2265,7 @@ mod tests {
     }
 
     struct StubSource {
+        rejected: Vec<(String, String)>,
         planned: Mutex<Vec<PlannedBaseline>>,
         fail_baseline_unavailable: std::sync::atomic::AtomicBool,
     }
@@ -2169,6 +2274,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 planned: Mutex::new(Vec::new()),
+                rejected: Vec::new(),
                 fail_baseline_unavailable: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -2234,8 +2340,18 @@ mod tests {
             window: ObservationWindow,
             targets: &[String],
             _required_collected_after: OffsetDateTime,
-            _metrics: &[String],
+            metrics: &[String],
         ) -> Result<Vec<Reading>, SourceError> {
+            if self
+                .rejected
+                .iter()
+                .any(|(station, metric)| targets.contains(station) && metrics.contains(metric))
+            {
+                return Err(SourceError::DataQuality {
+                    rejected_reports: 1,
+                    unverified_reports: 0,
+                });
+            }
             self.readings(window, targets).await
         }
 
@@ -2246,6 +2362,43 @@ mod tests {
         ) -> Result<Vec<PlannedBaseline>, SourceError> {
             Ok(self.planned.lock().unwrap().clone())
         }
+    }
+
+    #[tokio::test]
+    async fn adjusted_readings_void_only_failed_pairs_at_one_station() {
+        let mut event = event(2);
+        event.locations = ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE"]
+            .map(String::from)
+            .to_vec();
+        event.metrics = vec!["m1".into(), "m2".into()];
+        let window = ObservationWindow {
+            start: event.start_observation_date,
+            end: event.end_observation_date,
+        };
+        let mut source = StubSource::new();
+        source.rejected.push(("KAAA".into(), "m1".into()));
+        let readings = adjusted_readings(&source, &event, window, &[])
+            .await
+            .unwrap();
+        assert_eq!(readings.len(), 9);
+        assert!(
+            readings
+                .iter()
+                .any(|r| r.target == "KAAA" && r.metric == "m2")
+        );
+        source.rejected.push(("KAAA".into(), "m2".into()));
+        assert_eq!(
+            adjusted_readings(&source, &event, window, &[])
+                .await
+                .unwrap()
+                .len(),
+            8
+        );
+        source.rejected.push(("KBBB".into(), "m1".into()));
+        assert!(matches!(
+            adjusted_readings(&source, &event, window, &[]).await,
+            Err(SourceError::SettlementBlocked(_))
+        ));
     }
 
     fn test_line(target: &str, metric: &str, lower: f64, upper: f64) -> Line {
