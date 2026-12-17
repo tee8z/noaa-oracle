@@ -24,7 +24,7 @@ use crate::{
     },
     lines::{Line, LinePair},
     oracle::{Error, Oracle},
-    sources::{Metric, ObservationWindow},
+    sources::{Metric, ObservationWindow, ParRule},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -267,7 +267,7 @@ impl<'a> LinesRequest<'a> {
         if let Some(metric) = metrics.iter().find(|metric| {
             !source
                 .metric(metric)
-                .is_some_and(|metric| metric.calibrated)
+                .is_some_and(|metric| metric.calibrated || metric.par == ParRule::Categorical)
         }) {
             return Err(format!(
                 "{metric:?} is not a metric of this source with lines"

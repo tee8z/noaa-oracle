@@ -239,8 +239,20 @@ pub fn utc_midnight(time: OffsetDateTime) -> OffsetDateTime {
         .replace_time(Time::MIDNIGHT)
 }
 
+/// Whether a calibrated metric is zero-inflated (mostly `0.0` forecast and
+/// `0.0` observed on dry days), so line fitting filters to active windows
+/// (`baseline > 0.0 || observed > 0.0`) and cold-start falls back to its fixed
+/// `ParRule::Within` band until enough active windows accumulate.
+pub fn is_zero_inflated_metric(metric: &str) -> bool {
+    matches!(metric, "precip_amt" | "rain_amt" | "mix_amt" | "snow_amt")
+}
+
 /// Lines for every target with at least `min_windows` pairs of a metric, and
 /// a pooled line per metric (empty `target`) from all of them.
+///
+/// Zero-inflated precipitation/snowfall metrics exclude dry-dry pairs
+/// (`baseline <= 0.0 && observed <= 0.0`) so dry days do not collapse the
+/// tercile band to `[0.0, 0.0]`.
 pub fn fit_lines(
     pairs: &[LinePair],
     min_windows: usize,
@@ -250,6 +262,9 @@ pub fn fit_lines(
     let mut stations: BTreeMap<(&str, &str), Vec<&LinePair>> = BTreeMap::new();
     let mut pooled: BTreeMap<&str, Vec<&LinePair>> = BTreeMap::new();
     for pair in pairs {
+        if is_zero_inflated_metric(&pair.metric) && pair.baseline <= 0.0 && pair.observed <= 0.0 {
+            continue;
+        }
         stations
             .entry((pair.metric.as_str(), pair.target.as_str()))
             .or_default()
@@ -307,6 +322,27 @@ pub fn resolve(
     targets: &[String],
     metrics: &[String],
 ) -> Result<Vec<Line>, Vec<String>> {
+    resolve_with_fallbacks(
+        fits,
+        targets,
+        metrics,
+        0,
+        OffsetDateTime::UNIX_EPOCH,
+        |_| None,
+    )
+}
+
+/// Resolves lines like [`resolve`], falling back to a pooled `[-tol, +tol]`
+/// cold-start band (`windows = 0`) whenever `fallback_tolerance(metric)`
+/// returns `Some(tol)` and no station or pooled fit exists yet.
+pub fn resolve_with_fallbacks(
+    fits: &[Line],
+    targets: &[String],
+    metrics: &[String],
+    window_hours: i64,
+    fitted_at: OffsetDateTime,
+    fallback_tolerance: impl Fn(&str) -> Option<f64>,
+) -> Result<Vec<Line>, Vec<String>> {
     let mut lines = vec![];
     let mut missing = vec![];
     for target in targets {
@@ -326,7 +362,24 @@ pub fn resolve(
                     target: target.clone(),
                     ..line.clone()
                 }),
-                None => missing.push(format!("{target}/{metric}")),
+                None => match fallback_tolerance(metric) {
+                    Some(tol) if tol.is_finite() && tol > 0.0 => lines.push(Line {
+                        target: target.clone(),
+                        metric: metric.clone(),
+                        lower: -tol,
+                        upper: tol,
+                        level: LineLevel::Pooled,
+                        window_hours,
+                        windows: 0,
+                        over: 0,
+                        par: 0,
+                        under: 0,
+                        first_window: fitted_at,
+                        last_window: fitted_at,
+                        fitted_at,
+                    }),
+                    _ => missing.push(format!("{target}/{metric}")),
+                },
             }
         }
     }
@@ -502,6 +555,35 @@ pub async fn current(
     targets: &[String],
     metrics: &[String],
 ) -> Result<Result<Vec<Line>, Vec<String>>, sqlx::Error> {
+    current_with_fallbacks(
+        db,
+        settings,
+        source_id,
+        window,
+        targets,
+        metrics,
+        OffsetDateTime::UNIX_EPOCH,
+        |_| None,
+    )
+    .await
+}
+
+/// Like [`current`], using `fallback_tolerance` for cold-start zero-inflated
+/// metrics that do not yet have enough active windows in `line_fits`.
+#[allow(clippy::too_many_arguments)]
+pub async fn current_with_fallbacks(
+    db: &Database,
+    settings: &LineSettings,
+    source_id: &str,
+    window: ObservationWindow,
+    targets: &[String],
+    metrics: &[String],
+    fitted_at: OffsetDateTime,
+    fallback_tolerance: impl Fn(&str) -> Option<f64>,
+) -> Result<Result<Vec<Line>, Vec<String>>, sqlx::Error> {
+    if metrics.is_empty() {
+        return Ok(Ok(vec![]));
+    }
     let Some(hours) = settings.window_hours_for(window.end - window.start) else {
         return Ok(Err(targets
             .iter()
@@ -513,7 +595,14 @@ pub async fn current(
             .collect()));
     };
     let fits = db.line_fits(source_id, hours, targets, metrics).await?;
-    Ok(resolve(&fits, targets, metrics))
+    Ok(resolve_with_fallbacks(
+        &fits,
+        targets,
+        metrics,
+        hours,
+        fitted_at,
+        fallback_tolerance,
+    ))
 }
 
 #[cfg(test)]
@@ -567,6 +656,55 @@ mod mutation_tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].lower, -1.0);
         assert_eq!(lines[0].upper, 1.0);
+    }
+
+    #[test]
+    fn zero_inflated_precip_filters_dry_days_and_supports_cold_start_fallback() {
+        let fitted_at = datetime!(2030-02-01 00:00 UTC);
+        // 10 dry-dry days plus 3 active wet days with distinct misses (-0.2, 0.0, +0.3).
+        let mut pairs: Vec<LinePair> = (0..10)
+            .map(|day| LinePair {
+                target: "KDEN".into(),
+                metric: "precip_amt".into(),
+                window_start: datetime!(2030-01-01 00:00 UTC) + Duration::days(day),
+                baseline: 0.0,
+                observed: 0.0,
+            })
+            .collect();
+        for (offset, (baseline, observed)) in
+            [(0.2, 0.0), (0.3, 0.3), (0.1, 0.4)].into_iter().enumerate()
+        {
+            pairs.push(LinePair {
+                target: "KDEN".into(),
+                metric: "precip_amt".into(),
+                window_start: datetime!(2030-01-15 00:00 UTC) + Duration::days(offset as i64),
+                baseline,
+                observed,
+            });
+        }
+        let lines = fit_lines(&pairs, 3, 24, fitted_at);
+        // Dry-dry days were excluded, so `windows` counts only the 3 active days and the band is non-degenerate.
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].windows, 3);
+        assert!(lines[0].lower < 0.0 && lines[0].upper > 0.0);
+
+        // Cold-start fallback synthesizes [-tol, +tol] when no fitted line exists yet.
+        let targets = vec!["KDEN".to_owned()];
+        let metrics = vec!["precip_amt".to_owned(), "snow_amt".to_owned()];
+        let resolved =
+            resolve_with_fallbacks(&[], &targets, &metrics, 24, fitted_at, |m| match m {
+                "precip_amt" => Some(0.1),
+                "snow_amt" => Some(0.5),
+                _ => None,
+            })
+            .expect("cold-start fallback should succeed");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].lower, -0.1);
+        assert_eq!(resolved[0].upper, 0.1);
+        assert_eq!(resolved[0].level, LineLevel::Pooled);
+        assert_eq!(resolved[0].windows, 0);
+        assert_eq!(resolved[1].lower, -0.5);
+        assert_eq!(resolved[1].upper, 0.5);
     }
 
     struct StubSource {

@@ -43,9 +43,11 @@ const PROVISIONAL_LOOKBACK: Duration = Duration::hours(3);
 /// knots; direction is par within 22° either way; rain within 0.1", snow
 /// within 0.5", humidity within 5 points (against the forecast maximum).
 ///
-/// Temperatures, wind speed, and humidity can also be scored against fitted
-/// lines. Direction wraps around the compass and precipitation is mostly
-/// zero, so neither has lines.
+/// Temperatures, wind speed, humidity, and precipitation/snowfall amounts can
+/// also be scored against fitted lines (precipitation/snowfall amounts are
+/// calibrated on active wet/snow windows with a cold-start fallback to their
+/// fixed tolerance). Direction wraps around the compass and `precip_phase` is
+/// categorical, so neither has numeric lines.
 const METRICS: &[Metric] = &[
     Metric {
         id: TEMP_HIGH,
@@ -70,12 +72,12 @@ const METRICS: &[Metric] = &[
     Metric {
         id: RAIN_AMT,
         par: ParRule::Within(0.1),
-        calibrated: false,
+        calibrated: true,
     },
     Metric {
         id: SNOW_AMT,
         par: ParRule::Within(0.5),
-        calibrated: false,
+        calibrated: true,
     },
     Metric {
         id: HUMIDITY,
@@ -85,12 +87,12 @@ const METRICS: &[Metric] = &[
     Metric {
         id: PRECIP_AMT,
         par: ParRule::Within(0.1),
-        calibrated: false,
+        calibrated: true,
     },
     Metric {
         id: MIX_AMT,
         par: ParRule::Within(0.1),
-        calibrated: false,
+        calibrated: true,
     },
     Metric {
         id: PRECIP_PHASE,

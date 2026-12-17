@@ -33,7 +33,8 @@ use crate::{
     scoring::{self, NotUuidV7, PickRule, Scored, ScoringRules, StreakPickOutcome, StreakStanding},
     signing::{AttestError, KeyError, SigningKey},
     sources::{
-        LineCuts, ObservationWindow, OutcomeSource, PlannedBaseline, Reading, SourceError, Sources,
+        LineCuts, ObservationWindow, OutcomeSource, ParRule, PlannedBaseline, Reading, SourceError,
+        Sources, noaa,
     },
     statement::Statement,
 };
@@ -114,8 +115,12 @@ const COLLECTION_RUN: Duration = Duration::minutes(5);
 const COLLECTION_SETTLING: Duration = Duration::hours(2);
 
 /// Delay after a Streak round's observation window closes before strict
-/// round settlement runs, giving NOAA METAR/SHEF collections time to arrive.
+/// round settlement runs, giving NOAA METAR/MRMS collections time to arrive.
 const STREAK_ROUND_SETTLE_DELAY: Duration = Duration::hours(2);
+
+/// Delay for Streak rounds that include daily climate snowfall (`snow_amt`),
+/// giving NWS CLI / RCC-ACIS publication time to arrive.
+const STREAK_SNOW_SETTLE_DELAY: Duration = Duration::hours(6);
 
 /// How long after a Streak round's observation window closes the oracle waits
 /// for missing station observations before resolving unattestable picks as Push
@@ -474,7 +479,37 @@ impl Oracle {
         targets: &[String],
         metrics: &[String],
     ) -> Result<Result<Vec<Line>, Vec<String>>, Error> {
-        Ok(lines::current(&self.db, &self.lines, source, window, targets, metrics).await?)
+        let source_obj = self.sources.get(source);
+        let line_metrics: Vec<String> = metrics
+            .iter()
+            .filter(|metric| {
+                source_obj.is_none_or(|src| {
+                    src.metric(metric)
+                        .is_none_or(|m| m.par != ParRule::Categorical)
+                })
+            })
+            .cloned()
+            .collect();
+        let fallback_tolerance = |metric: &str| {
+            if !lines::is_zero_inflated_metric(metric) {
+                return None;
+            }
+            match source_obj.and_then(|src| src.metric(metric)).map(|m| m.par) {
+                Some(ParRule::Within(tol)) => Some(tol),
+                _ => None,
+            }
+        };
+        Ok(lines::current_with_fallbacks(
+            &self.db,
+            &self.lines,
+            source,
+            window,
+            targets,
+            &line_metrics,
+            self.now(),
+            fallback_tolerance,
+        )
+        .await?)
     }
 
     /// The forecast and observation of each past window that lines on `source`
@@ -518,7 +553,19 @@ impl Oracle {
             .remove(&earlier)
             .unwrap_or_default();
         let window_hours = self.lines.window_hours_for(window.end - window.start);
-        Ok(new_event.lines_from(&record, &frozen, window_hours)?)
+        let source_obj = self.sources.get(&new_event.source);
+        let line_metrics: Vec<String> = new_event
+            .metrics
+            .iter()
+            .filter(|metric| {
+                source_obj.is_none_or(|src| {
+                    src.metric(metric)
+                        .is_none_or(|m| m.par != ParRule::Categorical)
+                })
+            })
+            .cloned()
+            .collect();
+        Ok(new_event.lines_from(&record, &frozen, window_hours, &line_metrics)?)
     }
 
     /// The oracle's current time.
@@ -1380,20 +1427,38 @@ impl Oracle {
         // gate. Validation finishes before replacing either stored value.
         let entries = self.db.event_entries(event.id).await?;
         if signing_due {
-            validate_lines(event, &lines)?;
+            validate_lines(event, source.as_ref(), &lines)?;
         }
         let rule = |target: &str, metric: &str| match event.scoring_rules {
             ScoringRules::Fixed => source
                 .metric(metric)
                 .map(|metric| PickRule::Fixed(metric.par)),
-            ScoringRules::Lines => lines
-                .iter()
-                .find(|line| line.target == target && line.metric == metric)
-                .map(|line| PickRule::Line(line.band())),
-            ScoringRules::Showdown | ScoringRules::ShowdownAdjusted => lines
-                .iter()
-                .find(|line| line.target == target && line.metric == metric)
-                .map(|line| PickRule::Showdown(line.band())),
+            ScoringRules::Lines => {
+                if source
+                    .metric(metric)
+                    .is_some_and(|m| m.par == ParRule::Categorical)
+                {
+                    Some(PickRule::CategoricalLine)
+                } else {
+                    lines
+                        .iter()
+                        .find(|line| line.target == target && line.metric == metric)
+                        .map(|line| PickRule::Line(line.band()))
+                }
+            }
+            ScoringRules::Showdown | ScoringRules::ShowdownAdjusted => {
+                if source
+                    .metric(metric)
+                    .is_some_and(|m| m.par == ParRule::Categorical)
+                {
+                    Some(PickRule::CategoricalShowdown)
+                } else {
+                    lines
+                        .iter()
+                        .find(|line| line.target == target && line.metric == metric)
+                        .map(|line| PickRule::Showdown(line.band()))
+                }
+            }
             ScoringRules::Streak => None,
         };
         let scored = entries
@@ -1488,8 +1553,13 @@ impl Oracle {
                 start: round.start_observation_date,
                 end: round.end_observation_date,
             };
+            let settle_delay = if event.metrics.iter().any(|m| m == noaa::SNOW_AMT) {
+                STREAK_SNOW_SETTLE_DELAY
+            } else {
+                STREAK_ROUND_SETTLE_DELAY
+            };
             let round_signing_date =
-                (round.end_observation_date + STREAK_ROUND_SETTLE_DELAY).min(event.signing_date);
+                (round.end_observation_date + settle_delay).min(event.signing_date);
             if now < round_signing_date {
                 if let Ok(provisional) = source.readings(round_window, &event.locations).await {
                     let _ = self.db.replace_readings(event.id, provisional).await;
@@ -1803,9 +1873,13 @@ fn entry_scores(scored: &[Scored]) -> Vec<EntryScore> {
         .collect()
 }
 
-/// A `lines` or `showdown` event needs its line for every enabled pair; they
-/// are stored with the event, so a missing one means the record is damaged.
-fn validate_lines(event: &EventRecord, lines: &[Line]) -> Result<(), SourceError> {
+/// A `lines` or `showdown` event needs its line for every calibrated (non-categorical)
+/// enabled pair; they are stored with the event, so a missing one means the record is damaged.
+fn validate_lines(
+    event: &EventRecord,
+    source: &dyn OutcomeSource,
+    lines: &[Line],
+) -> Result<(), SourceError> {
     if !event.scoring_rules.uses_lines() {
         return Ok(());
     }
@@ -1813,6 +1887,11 @@ fn validate_lines(event: &EventRecord, lines: &[Line]) -> Result<(), SourceError
         .locations
         .iter()
         .flat_map(|target| event.metrics.iter().map(move |metric| (target, metric)))
+        .filter(|(_, metric)| {
+            source
+                .metric(metric)
+                .is_none_or(|m| m.par != ParRule::Categorical)
+        })
         .filter(|(target, metric)| {
             lines
                 .iter()
@@ -2421,16 +2500,17 @@ mod tests {
 
     #[test]
     fn validate_lines_and_settlement_readings_reject_missing_entries() {
+        let source = StubSource::new();
         let mut lines_event = event(2);
         lines_event.scoring_rules = ScoringRules::Lines;
         lines_event.locations = vec!["KAAA".into()];
         lines_event.metrics = vec!["m1".into()];
         let good_line = test_line("KAAA", "m1", -1.0, 1.0);
         // Single-target lines event checks target == line.target (kills == -> !=).
-        assert!(validate_lines(&lines_event, &[good_line]).is_ok());
+        assert!(validate_lines(&lines_event, &source, &[good_line]).is_ok());
         // Missing line fails (kills -> Ok(())).
         assert!(matches!(
-            validate_lines(&lines_event, &[]),
+            validate_lines(&lines_event, &source, &[]),
             Err(SourceError::SettlementBlocked(_))
         ));
 
