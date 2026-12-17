@@ -760,6 +760,9 @@ fn mock_observation_data() -> Vec<Observation> {
         rain_amt: None,
         snow_amt: None,
         ice_amt: None,
+        precip_amt: None,
+        mix_amt: None,
+        precip_phase: None,
     }]
 }
 
@@ -781,6 +784,9 @@ fn mock_forecast_data() -> Vec<Forecast> {
             rain_amt: None,
             snow_amt: None,
             ice_amt: None,
+            precip_amt: None,
+            mix_amt: None,
+            precip_phase: None,
         },
         Forecast {
             station_id: String::from("KORD"),
@@ -798,6 +804,9 @@ fn mock_forecast_data() -> Vec<Forecast> {
             rain_amt: None,
             snow_amt: None,
             ice_amt: None,
+            precip_amt: None,
+            mix_amt: None,
+            precip_phase: None,
         },
     ]
 }

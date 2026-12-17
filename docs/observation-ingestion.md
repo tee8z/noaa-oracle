@@ -120,3 +120,18 @@ Inspect the receipts and Oracle eligibility before declaring recovery complete.
 Restart the scheduled collector after the command exits, including after a failure.
 Old events retain their existing publication grace and expiry rules.
 Recovery does not reopen expired events or force an attestation.
+
+## Bulk Precipitation, Snowfall, and Phase Sources
+
+To avoid per-station `api.weather.gov` rate limits while settling precipitation amounts, measured snowfall, and rain/snow/mix phase splits deterministically:
+
+- **NDFD Forecasts (`&wx=wx`)**: The forecast collector requests `&wx=wx` alongside `qpf`, `snow`, `iceaccum`, and `snowratio` in the same NDFD DWML request, recording categorical `<weather>` tags in `forecast_weather` for each 6-hour UTC synoptic period (`00/06/12/18Z`).
+- **NOAA MRMS `MultiSensor_QPE_01H_Pass2_00.00` (`mrms_precipitation` footer, `noaa-mrms-v1`)**: Fetched hourly from public AWS Open Data (`https://noaa-mrms-pds.s3.amazonaws.com/{CONUS,ALASKA,HAWAII}/...`) with zero authentication or rate limits. The pure-Rust GRIB2 Template `3.0` + Template `5.41` PNG decoder extracts exact station pixels (`mm / 25.4`), treats negative sentinels (`-1.0`/`-3.0 mm`) as missing (never zero), and embeds each newly published `.grib2.gz` once (`grib2+gzip+base64`) with SHA-256 verification. Paired with `PWINO`-free METAR present-weather tokens across matched 6-hour UTC blocks to settle `precip_amt`, `rain_amt`, `mix_amt`, and `precip_phase`.
+- **NOAA RCC-ACIS `MultiStnData` (`climate_observations` footer, `rcc-acis-v1`)**: Bulk JSON POST to `https://data.rcc-acis.org/MultiStnData` (official NOAA NCEI-funded Regional Climate Center API powering `weather.gov`'s NOWData, `<= 3` POSTs/date for all stations) returning human-verified NWS CLI daily snowfall and precipitation. Trace `"T"` normalizes to `0.0"` (`*_trace = true`); `"M"`/`"S"` stays missing and holds `snow_amt` settlement.
+
+Read-only verification probes:
+
+```bash
+cargo run -p daemon --example audit_mrms -- KORD KBUF PANC
+cargo run -p daemon --example audit_acis -- KMSP KNYC KORD PANC
+```

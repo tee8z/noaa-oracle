@@ -80,8 +80,39 @@ pub struct Parameter {
     // holds snow ratio (ratio of snow accumulation to liquid equivalent)
     pub winter_weather_outlook: Option<DataReading>,
 
+    #[serde(rename = "weather")]
+    // holds categorical NDFD weather conditions (rain, snow, freezing rain, sleet, mix)
+    pub weather: Option<WeatherReading>,
+
     #[serde(rename = "@applicable-location")]
     pub applicable_location: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct WeatherReading {
+    #[serde(rename = "@time-layout")]
+    pub time_layout: String,
+
+    #[serde(rename = "weather-conditions", default)]
+    pub conditions: Vec<WeatherConditions>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct WeatherConditions {
+    #[serde(rename = "value", default)]
+    pub values: Vec<WeatherConditionValue>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct WeatherConditionValue {
+    #[serde(rename = "@weather-type", default)]
+    pub weather_type: Option<String>,
+
+    #[serde(rename = "@coverage", default)]
+    pub coverage: Option<String>,
+
+    #[serde(rename = "@intensity", default)]
+    pub intensity: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]

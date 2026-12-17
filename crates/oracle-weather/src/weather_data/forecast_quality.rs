@@ -14,7 +14,7 @@ const VERSION: &str = "ndfd-native-v1";
 const SOURCE_PREFIX: &str =
     "https://graphical.weather.gov/xml/sample_products/browser_interface/ndfdXMLclient.php?";
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
-const METRICS: [&str; 7] = [
+const METRICS: [&str; 10] = [
     "temp_high",
     "temp_low",
     "wind_speed",
@@ -22,6 +22,9 @@ const METRICS: [&str; 7] = [
     "rain_amt",
     "snow_amt",
     "humidity",
+    "precip_amt",
+    "mix_amt",
+    "precip_phase",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -52,6 +55,8 @@ struct Row {
     source_layouts: Option<String>,
     quality_status: Option<String>,
     quality_reason: Option<String>,
+    #[serde(default)]
+    forecast_weather: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -102,7 +107,8 @@ fn row_query(
         forecast_interval_version := forecast_interval_version, interval_kind := interval_kind,
         source_url := source_url, source_received_at := source_received_at,
         source_xml_sha256 := source_xml_sha256, source_location := source_location,
-        source_layouts := source_layouts, quality_status := quality_status, quality_reason := quality_reason
+        source_layouts := source_layouts, quality_status := quality_status, quality_reason := quality_reason,
+        forecast_weather := forecast_weather
     ))::VARCHAR AS forecast_json FROM ({rows})
     WHERE generated_ts IS NULL OR (generated_ts >= '{}'::TIMESTAMPTZ AND generated_ts <= '{}'::TIMESTAMPTZ)"#,
         issued.0.format(&Rfc3339)?,
@@ -395,7 +401,8 @@ impl<'a> Station<'a> {
             "wind_speed" => &["wind_speed"],
             "wind_direction" => &["wind_speed", "wind_direction"],
             "snow_amt" => &["snow_amt"],
-            "rain_amt" => &[
+            "precip_amt" => &["liquid_precipitation_amt"],
+            "rain_amt" | "mix_amt" | "precip_phase" => &[
                 "liquid_precipitation_amt",
                 "snow_amt",
                 "ice_amt",
@@ -691,18 +698,48 @@ impl<'a> Station<'a> {
                     .ok_or("direction at the peak wind is missing")
             }
             "snow_amt" => sum_chain(&self.samples("snow_amt", start, end, false)?, start, end),
+            "precip_amt" => sum_chain(
+                &self.samples("liquid_precipitation_amt", start, end, false)?,
+                start,
+                end,
+            ),
+            "mix_amt" | "precip_phase" => {
+                let blocks = self.precip_blocks(start, end)?;
+                if metric == "mix_amt" {
+                    let mix: f64 = blocks.iter().map(|b| b.mix_in).sum();
+                    if mix.is_finite() {
+                        Ok(mix)
+                    } else {
+                        Err("precipitation components are inconsistent")
+                    }
+                } else {
+                    let phases: Vec<_> = blocks.iter().map(|b| b.phase).collect();
+                    Ok(noaa_oracle_core::precip_phase::summarize_window_phase(&phases).as_f64())
+                }
+            }
             "rain_amt" => {
-                let qpf = sum_chain(
-                    &self.samples("liquid_precipitation_amt", start, end, false)?,
-                    start,
-                    end,
-                )?;
+                let qpf = self.samples("liquid_precipitation_amt", start, end, false)?;
+                sum_chain(&qpf, start, end)?;
                 let snow = self.samples("snow_amt", start, end, false)?;
                 sum_chain(&snow, start, end)?;
-                let ice = sum_chain(&self.samples("ice_amt", start, end, false)?, start, end)?;
-                if ice > 0.0 {
+                let ice = self.samples("ice_amt", start, end, false)?;
+                let ice_sum = sum_chain(&ice, start, end)?;
+                // Preserve strict legacy rain_amt when no forecast_weather tags are present
+                // and ice > 0 (ice accretion has no liquid-equivalent conversion).
+                let has_wx = self.has_weather_tags(start, end);
+                if has_wx {
+                    let blocks = self.precip_blocks(start, end)?;
+                    let rain: f64 = blocks.iter().map(|b| b.rain_in).sum();
+                    return if rain.is_finite() {
+                        Ok(rain)
+                    } else {
+                        Err("precipitation components are inconsistent")
+                    };
+                }
+                if ice_sum > 0.0 {
                     return Err("ice accretion has no verified liquid-equivalent conversion");
                 }
+                let qpf_sum: f64 = qpf.iter().map(|s| s.value).sum();
                 let mut snow_liquid = 0.0;
                 if snow.iter().any(|sample| sample.value > 0.0) {
                     let ratios = self.samples("snow_ratio", start, end, false)?;
@@ -718,7 +755,7 @@ impl<'a> Station<'a> {
                         snow_liquid += sample.value / ratio.value;
                     }
                 }
-                let rain = qpf - snow_liquid - ice;
+                let rain = qpf_sum - snow_liquid - ice_sum;
                 if !rain.is_finite() || rain < 0.0 {
                     Err("precipitation components are inconsistent")
                 } else {
@@ -727,6 +764,83 @@ impl<'a> Station<'a> {
             }
             _ => Err("unknown settlement metric"),
         }
+    }
+
+    fn has_weather_tags(&self, start: i64, end: i64) -> bool {
+        self.rows.iter().any(|(row, _)| {
+            row.forecast_weather.is_some()
+                && row
+                    .begin
+                    .zip(row.end)
+                    .is_some_and(|(b, e)| b < end && e >= start)
+        })
+    }
+
+    fn wx_tags_for_block(&self, block_start: i64, block_end: i64) -> Option<String> {
+        let mut tags = BTreeSet::new();
+        for (row, _) in &self.rows {
+            let Some(wx) = row.forecast_weather.as_deref() else {
+                continue;
+            };
+            let (Some(b), Some(e)) = (row.begin, row.end) else {
+                continue;
+            };
+            // Match NDFD weather instants/periods overlapping this 6h synoptic block.
+            let overlaps = if b == e {
+                b >= block_start && b < block_end
+            } else {
+                b < block_end && e > block_start
+            };
+            if overlaps {
+                for tag in wx.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    tags.insert(tag.to_owned());
+                }
+            }
+        }
+        (!tags.is_empty()).then(|| tags.into_iter().collect::<Vec<_>>().join(","))
+    }
+
+    fn precip_blocks(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> Check<Vec<noaa_oracle_core::precip_phase::BlockSplit>> {
+        let qpf = self.samples("liquid_precipitation_amt", start, end, false)?;
+        sum_chain(&qpf, start, end)?;
+        let snow = self.samples("snow_amt", start, end, false)?;
+        sum_chain(&snow, start, end)?;
+        let ice = self.samples("ice_amt", start, end, false)?;
+        sum_chain(&ice, start, end)?;
+        let ratios = self
+            .samples("snow_ratio", start, end, false)
+            .unwrap_or_default();
+
+        let mut splits = Vec::with_capacity(qpf.len());
+        for period in &qpf {
+            let snow_val = snow
+                .iter()
+                .find(|s| s.start == period.start && s.end == period.end)
+                .map(|s| s.value)
+                .ok_or("snow period does not match liquid precipitation period")?;
+            let ice_val = ice
+                .iter()
+                .find(|s| s.start == period.start && s.end == period.end)
+                .map(|s| s.value)
+                .ok_or("ice period does not match liquid precipitation period")?;
+            let ratio_val = ratios
+                .iter()
+                .find(|r| r.start == period.start && r.end == period.end && r.value > 0.0)
+                .map(|r| r.value);
+            let wx = self.wx_tags_for_block(period.start, period.end);
+            splits.push(noaa_oracle_core::precip_phase::classify_forecast_block(
+                period.value,
+                snow_val,
+                ice_val,
+                ratio_val,
+                wx.as_deref(),
+            )?);
+        }
+        Ok(splits)
     }
 }
 

@@ -65,6 +65,9 @@ pub enum ParRule {
     Within(f64),
     /// Par when the angular distance on a 360° compass is within the tolerance.
     Compass(f64),
+    /// Categorical phase prediction (`Dry` | `Rain` | `Mix` | `Snow`): exact match
+    /// earns 10 points when agreeing with the forecast phase or 20 points on an upset.
+    Categorical,
 }
 
 /// A metric a source can score.

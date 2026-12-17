@@ -5,8 +5,11 @@
 //! - File system utilities
 //! - Common types
 
+pub mod acis;
 mod config;
 pub mod fs;
+pub mod mrms;
+pub mod precip_phase;
 pub mod shef;
 
 pub use config::{

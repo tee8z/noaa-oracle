@@ -27,6 +27,9 @@ pub const WIND_DIRECTION: &str = "wind_direction";
 pub const RAIN_AMT: &str = "rain_amt";
 pub const SNOW_AMT: &str = "snow_amt";
 pub const HUMIDITY: &str = "humidity";
+pub const PRECIP_AMT: &str = "precip_amt";
+pub const MIX_AMT: &str = "mix_amt";
+pub const PRECIP_PHASE: &str = "precip_phase";
 
 /// NOAA publishes up to a week of forecast periods per issue. Settlement
 /// looks this far back for the latest publication before an event.
@@ -78,6 +81,21 @@ const METRICS: &[Metric] = &[
         id: HUMIDITY,
         par: ParRule::Within(5.0),
         calibrated: true,
+    },
+    Metric {
+        id: PRECIP_AMT,
+        par: ParRule::Within(0.1),
+        calibrated: false,
+    },
+    Metric {
+        id: MIX_AMT,
+        par: ParRule::Within(0.1),
+        calibrated: false,
+    },
+    Metric {
+        id: PRECIP_PHASE,
+        par: ParRule::Categorical,
+        calibrated: false,
     },
 ];
 
@@ -141,10 +159,42 @@ impl OutcomeSource for NoaaWeather {
     /// station's low. Relative humidity periods don't follow those halves.
     fn check_window(&self, window: ObservationWindow, metrics: &[String]) -> Result<(), String> {
         let length = window.end - window.start;
+        let start = window.start.to_offset(time::UtcOffset::UTC);
+        let end = window.end.to_offset(time::UtcOffset::UTC);
+        let six_hour_aligned = start.hour().is_multiple_of(6)
+            && start.minute() == 0
+            && start.second() == 0
+            && start.nanosecond() == 0
+            && end.hour().is_multiple_of(6)
+            && end.minute() == 0
+            && end.second() == 0
+            && end.nanosecond() == 0;
+        let climate_day_aligned = length >= Duration::DAY
+            && length.whole_seconds() % 86_400 == 0
+            && start.hour() == 6
+            && start.minute() == 0
+            && start.second() == 0
+            && start.nanosecond() == 0;
+
+        if metrics.iter().any(|m| m == SNOW_AMT) && !climate_day_aligned {
+            return Err(
+                "snow_amt requires a ClimateDay window (24-hour multiples starting at 06:00 UTC)"
+                    .into(),
+            );
+        }
+        if let Some(metric) = metrics
+            .iter()
+            .find(|m| matches!(m.as_str(), PRECIP_AMT | MIX_AMT | PRECIP_PHASE))
+            && !six_hour_aligned
+        {
+            return Err(format!(
+                "{metric} requires 6-hour UTC boundaries (00:00, 06:00, 12:00, or 18:00 UTC)"
+            ));
+        }
+
         if length >= Duration::DAY {
             return Ok(());
         }
-        let start = window.start.to_offset(time::UtcOffset::UTC);
         let half = (length == Duration::hours(12)
             && start.time().minute() == 0
             && start.time().second() == 0
@@ -520,6 +570,9 @@ fn settlement_metric(observation: &SettlementObservation, metric: &str) -> Optio
         RAIN_AMT => observation.rain_amt,
         SNOW_AMT => observation.snow_amt,
         HUMIDITY => observation.humidity.map(|value| value as f64),
+        PRECIP_AMT => observation.precip_amt,
+        MIX_AMT => observation.mix_amt,
+        PRECIP_PHASE => observation.precip_phase,
         _ => None,
     }
 }
@@ -533,6 +586,13 @@ fn observed_metric(observation: &Observation, metric: &str) -> Option<f64> {
         RAIN_AMT => observation.rain_amt,
         SNOW_AMT => observation.snow_amt,
         HUMIDITY => observation.humidity.map(|value| value as f64),
+        PRECIP_AMT => observation.precip_amt,
+        MIX_AMT => observation.mix_amt,
+        PRECIP_PHASE => observation
+            .precip_phase
+            .as_deref()
+            .and_then(noaa_oracle_core::precip_phase::PrecipPhase::parse)
+            .map(|p| p.as_f64()),
         _ => None,
     }
 }
@@ -616,6 +676,9 @@ mod tests {
                 rain_amt: None,
                 snow_amt: None,
                 ice_amt: None,
+                precip_amt: None,
+                mix_amt: None,
+                precip_phase: None,
             }])
         }
         async fn daily_observations(

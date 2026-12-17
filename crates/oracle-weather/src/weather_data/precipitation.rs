@@ -51,9 +51,12 @@ struct Report {
 
 #[derive(Default, Debug)]
 struct Totals {
+    precip: Option<f64>,
     rain: Option<f64>,
+    mix: Option<f64>,
     snow: Option<f64>,
     ice: Option<f64>,
+    phase: Option<f64>,
     wind_complete: bool,
     direction_complete: bool,
     humidity: Option<i64>,
@@ -346,9 +349,12 @@ fn totals(reports: &[Report], start: OffsetDateTime, end: OffsetDateTime) -> Tot
         }
     }
     Totals {
+        precip: None,
         rain: chain(rain, start, end),
+        mix: None,
         snow: chain(snow, start, end),
         ice: chain(ice, start, end),
+        phase: None,
         wind_complete: sampling_complete(reports.iter().filter(|row| row.wind), start, end),
         direction_complete: sampling_complete(
             reports.iter().filter(|row| row.direction),
@@ -600,9 +606,12 @@ pub(super) fn apply(
             row.get::<_, bool>(7)?,
             row.get::<_, Option<i64>>(8)?,
             row.get::<_, bool>(9)?,
+            row.get::<_, Option<f64>>(10).unwrap_or(None),
+            row.get::<_, Option<f64>>(11).unwrap_or(None),
         ))
     })?;
     let mut by_station = BTreeMap::<String, Vec<Report>>::new();
+    let mut station_coords = BTreeMap::<String, (f64, f64)>::new();
     for row in rows {
         let (
             station,
@@ -615,7 +624,15 @@ pub(super) fn apply(
             direction,
             humidity,
             temperature,
+            lat,
+            lon,
         ) = row?;
+        if let (Some(lat), Some(lon)) = (lat, lon)
+            && lat.is_finite()
+            && lon.is_finite()
+        {
+            station_coords.entry(station.clone()).or_insert((lat, lon));
+        }
         let time = OffsetDateTime::parse(&timestamp, &Rfc3339)?;
         by_station.entry(station).or_default().push(Report {
             time,
@@ -630,6 +647,8 @@ pub(super) fn apply(
         });
     }
     let fixed_hours = super::shef::Evidence::read(connection, files)?;
+    let mrms_evidence = super::mrms::Evidence::read(connection, files, &station_coords)?;
+    let acis_evidence = super::acis::Evidence::read(connection, files)?;
     let found = extremes(batches)?;
     every_station_sampled(&by_station, requirement, &found)?;
     let mut measured = HashMap::new();
@@ -658,6 +677,35 @@ pub(super) fn apply(
             value.snow = None;
             value.ice = None;
         }
+
+        // MRMS Pass2 hourly QPE: exact UTC-hour total liquid equivalent and 6-hour
+        // synoptic block Rain / Snow / Mix splits paired with verified METAR present weather.
+        if let Some(hourly) = mrms_evidence.hourly_series(&station, requirement) {
+            let total_liquid: f64 = hourly.iter().map(|(_, _, amt)| *amt).sum();
+            if total_liquid.is_finite() {
+                value.precip = Some(total_liquid);
+            }
+            if let Some((rain, mix, phase)) = classify_mrms_blocks(&hourly, &reports) {
+                value.rain = Some(rain);
+                value.mix = Some(mix);
+                value.phase = Some(phase);
+            } else if requirement.scores("rain_amt")
+                || requirement.scores("mix_amt")
+                || requirement.scores("precip_phase")
+            {
+                value.rain = None;
+                value.mix = None;
+                value.phase = None;
+            }
+        }
+
+        // NOAA RCC-ACIS (NWS CLI) authoritative human-verified daily snowfall.
+        if acis_evidence.has_snow_station(&station)
+            || (requirement.scores("snow_amt") && !acis_evidence.is_empty())
+        {
+            value.snow = acis_evidence.snow_total(&station, requirement);
+        }
+
         measured.insert(station, value);
     }
     let mut output = Vec::new();
@@ -679,11 +727,13 @@ pub(super) fn apply(
             ),
             ("snow_amt", |value: &Totals| value.snow),
             ("ice_amt", |value: &Totals| value.ice),
+            ("precip_amt", |value: &Totals| value.precip),
+            ("mix_amt", |value: &Totals| value.mix),
+            ("precip_phase", |value: &Totals| value.phase),
         ] {
-            let index = batch
-                .schema()
-                .index_of(name)
-                .map_err(|_| Error::QualityUnavailable)?;
+            let Ok(index) = batch.schema().index_of(name) else {
+                continue;
+            };
             let values: Float64Array = (0..batch.num_rows())
                 .map(|row| measured.get(stations.value(row)).and_then(field))
                 .collect();
@@ -737,6 +787,273 @@ pub(super) fn apply(
             })
             .collect();
         columns[index] = Arc::new(values) as ArrayRef;
+        output.push(
+            RecordBatch::try_new(batch.schema(), columns).map_err(|_| Error::QualityUnavailable)?,
+        );
+    }
+    Ok(output)
+}
+
+/// Partition an exact hourly MRMS series into matched 6-hour UTC synoptic blocks (`00/06/12/18Z`)
+/// using verified METAR present-weather tokens in each hour.
+fn classify_mrms_blocks(
+    hourly: &[(OffsetDateTime, OffsetDateTime, f64)],
+    reports: &[Report],
+) -> Option<(f64, f64, f64)> {
+    use noaa_oracle_core::precip_phase::{
+        ObservedHour, PhaseFlags, classify_observed_block, parse_metar_phase_flags,
+        summarize_window_phase,
+    };
+
+    if hourly.is_empty() || !hourly.len().is_multiple_of(6) {
+        return None;
+    }
+    let parsed_reports: Vec<(OffsetDateTime, bool, PhaseFlags)> = reports
+        .iter()
+        .map(|r| (r.time, r.verified, parse_metar_phase_flags(&r.raw, None)))
+        .collect();
+
+    let mut rain_total = 0.0;
+    let mut mix_total = 0.0;
+    let mut block_phases = Vec::with_capacity(hourly.len() / 6);
+
+    for block in hourly.chunks(6) {
+        let mut per_hour_flags: Vec<Vec<(bool, PhaseFlags)>> = Vec::with_capacity(6);
+        for &(h_start, h_end, _) in block {
+            // Include METAR reports in `[h_start, h_end]` plus closing routine report up to +10m
+            // (routine ASOS METARs report at :51-:56 and carry remarks for the hour).
+            let flags: Vec<(bool, PhaseFlags)> = parsed_reports
+                .iter()
+                .filter(|(t, _, _)| *t >= h_start && *t <= h_end + Duration::minutes(10))
+                .map(|(_, verified, f)| (*verified, *f))
+                .collect();
+            per_hour_flags.push(flags);
+        }
+        let obs_hours: Vec<ObservedHour<'_>> = block
+            .iter()
+            .zip(per_hour_flags.iter())
+            .map(|(&(start, end, liquid_in), flags)| ObservedHour {
+                start,
+                end,
+                liquid_in,
+                reports: flags.as_slice(),
+            })
+            .collect();
+        let split = classify_observed_block(&obs_hours).ok()?;
+        rain_total += split.rain_in;
+        mix_total += split.mix_in;
+        block_phases.push(split.phase);
+    }
+
+    let phase = summarize_window_phase(&block_phases).as_f64();
+    (rain_total.is_finite() && mix_total.is_finite()).then_some((rain_total, mix_total, phase))
+}
+
+/// Overlay provisional MRMS liquid/phase totals and ACIS snowfall onto live `observation_data()`
+/// batches when archived `mrms_precipitation` or `climate_observations` metadata are present.
+/// Legacy parquet files without MRMS/ACIS metadata are returned untouched.
+pub(super) fn apply_provisional(
+    connection: &Connection,
+    files: &[String],
+    rows_sql: &str,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    batches: &[RecordBatch],
+) -> Result<Vec<RecordBatch>, Error> {
+    use noaa_oracle_core::precip_phase::{
+        ObservedHour, PhaseFlags, classify_observed_block, parse_metar_phase_flags,
+        summarize_window_phase,
+    };
+
+    if batches.is_empty() || files.is_empty() || start >= end {
+        return Ok(batches.to_vec());
+    }
+    let acis_evidence = super::acis::Evidence::read(connection, files)?;
+    // Cheap pre-check for MRMS metadata before loading per-row METAR coordinates.
+    let has_mrms = {
+        let probe = super::mrms::Evidence::read(connection, files, &BTreeMap::new())?;
+        !probe.is_empty()
+    };
+    if !has_mrms && acis_evidence.is_empty() {
+        return Ok(batches.to_vec());
+    }
+
+    let mut by_station = BTreeMap::<String, Vec<(OffsetDateTime, bool, PhaseFlags)>>::new();
+    let mut station_coords = BTreeMap::<String, (f64, f64)>::new();
+    if has_mrms {
+        let mut statement = connection.prepare(rows_sql)?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, Option<f64>>(10).unwrap_or(None),
+                row.get::<_, Option<f64>>(11).unwrap_or(None),
+            ))
+        })?;
+        for row in rows {
+            let (station, timestamp, raw, verified, lat, lon) = row?;
+            if let (Some(lat), Some(lon)) = (lat, lon)
+                && lat.is_finite()
+                && lon.is_finite()
+            {
+                station_coords.entry(station.clone()).or_insert((lat, lon));
+            }
+            if let Ok(time) = OffsetDateTime::parse(&timestamp, &Rfc3339) {
+                let flags = parse_metar_phase_flags(raw.as_deref().unwrap_or_default(), None);
+                by_station
+                    .entry(station)
+                    .or_default()
+                    .push((time, verified, flags));
+            }
+        }
+    }
+
+    let mrms_evidence = if has_mrms {
+        super::mrms::Evidence::read(connection, files, &station_coords)?
+    } else {
+        super::mrms::Evidence::default()
+    };
+
+    #[derive(Default)]
+    struct Overlay {
+        precip: Option<f64>,
+        rain: Option<f64>,
+        mix: Option<f64>,
+        phase: Option<f64>,
+        snow: Option<f64>,
+    }
+
+    let mut overlays = HashMap::<String, Overlay>::new();
+    for batch in batches {
+        let Ok(station_index) = batch.schema().index_of("station_id") else {
+            continue;
+        };
+        let Some(stations) = batch
+            .column(station_index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+        else {
+            continue;
+        };
+        for row in 0..batch.num_rows() {
+            let station = stations.value(row);
+            if overlays.contains_key(station) {
+                continue;
+            }
+            let mut overlay = Overlay::default();
+            if has_mrms {
+                let series = mrms_evidence.provisional_series(station, start, end);
+                if !series.is_empty() {
+                    let total: f64 = series.iter().map(|(_, _, amt)| *amt).sum();
+                    if total.is_finite() {
+                        overlay.precip = Some(total);
+                    }
+                    let reports = by_station.get(station).map(Vec::as_slice).unwrap_or(&[]);
+                    // Group available MRMS hours by 6-hour UTC synoptic block so live phase/rain/mix
+                    // progress monotonically during the window.
+                    let mut by_block =
+                        BTreeMap::<i64, Vec<(OffsetDateTime, OffsetDateTime, f64)>>::new();
+                    for &(h_start, h_end, amt) in &series {
+                        let block_key = h_start.unix_timestamp().div_euclid(6 * 3600);
+                        by_block
+                            .entry(block_key)
+                            .or_default()
+                            .push((h_start, h_end, amt));
+                    }
+                    let mut rain_total = 0.0;
+                    let mut mix_total = 0.0;
+                    let mut phases = Vec::new();
+                    let mut ok = true;
+                    for hours in by_block.values() {
+                        let mut per_hour_flags = Vec::with_capacity(hours.len());
+                        for &(h_start, h_end, _) in hours {
+                            let flags: Vec<(bool, PhaseFlags)> = reports
+                                .iter()
+                                .filter(|(t, _, _)| {
+                                    *t >= h_start && *t <= h_end + Duration::minutes(10)
+                                })
+                                .map(|(_, verified, f)| (*verified, *f))
+                                .collect();
+                            per_hour_flags.push(flags);
+                        }
+                        let obs_hours: Vec<ObservedHour<'_>> = hours
+                            .iter()
+                            .zip(per_hour_flags.iter())
+                            .map(|(&(s, e, liquid_in), flags)| ObservedHour {
+                                start: s,
+                                end: e,
+                                liquid_in,
+                                reports: flags.as_slice(),
+                            })
+                            .collect();
+                        match classify_observed_block(&obs_hours) {
+                            Ok(split) => {
+                                rain_total += split.rain_in;
+                                mix_total += split.mix_in;
+                                phases.push(split.phase);
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && !phases.is_empty() && rain_total.is_finite() && mix_total.is_finite() {
+                        overlay.rain = Some(rain_total);
+                        overlay.mix = Some(mix_total);
+                        overlay.phase = Some(summarize_window_phase(&phases).as_f64());
+                    }
+                }
+            }
+            if !acis_evidence.is_empty() {
+                overlay.snow = acis_evidence.provisional_snow(station, start, end);
+            }
+            overlays.insert(station.to_owned(), overlay);
+        }
+    }
+
+    let mut output = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let Ok(station_index) = batch.schema().index_of("station_id") else {
+            output.push(batch.clone());
+            continue;
+        };
+        let Some(stations) = batch
+            .column(station_index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+        else {
+            output.push(batch.clone());
+            continue;
+        };
+        let mut columns = batch.columns().to_vec();
+        for (name, field) in [
+            (
+                "precip_amt",
+                (|o: &Overlay| o.precip) as fn(&Overlay) -> Option<f64>,
+            ),
+            ("rain_amt", |o: &Overlay| o.rain),
+            ("mix_amt", |o: &Overlay| o.mix),
+            ("precip_phase", |o: &Overlay| o.phase),
+            ("snow_amt", |o: &Overlay| o.snow),
+        ] {
+            let Ok(index) = batch.schema().index_of(name) else {
+                continue;
+            };
+            let existing = batch.column(index).as_any().downcast_ref::<Float64Array>();
+            let values: Float64Array = (0..batch.num_rows())
+                .map(|row| {
+                    let station = stations.value(row);
+                    overlays
+                        .get(station)
+                        .and_then(field)
+                        .or_else(|| existing.and_then(|arr| super::double(arr, row)))
+                })
+                .collect();
+            columns[index] = Arc::new(values) as ArrayRef;
+        }
         output.push(
             RecordBatch::try_new(batch.schema(), columns).map_err(|_| Error::QualityUnavailable)?,
         );

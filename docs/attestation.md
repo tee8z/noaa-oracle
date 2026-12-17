@@ -432,3 +432,9 @@ The announced expiry remains available to the coordinator and participants under
 Precipitation and other configured metrics remain eligible when their requested intervals have verifiable values.
 The oracle does not change an announced observation window to make missing data fit.
 See [settlement operations](settlement-operations.md) for rollout and blocked-event checks.
+
+### Precipitation, Snowfall, and Phase Settlement Rules
+
+- **`precip_amt` / `rain_amt` / `mix_amt` (`ParRule::Within(0.1)`)**: Require 6-hour-aligned UTC boundaries (`00/06/12/18Z`) and `signing_date >= end + 2h` so MRMS Pass2 hourly grids (`:56` publication latency) cover every hour in `[start, end)`.
+- **`snow_amt` (`ParRule::Within(0.5)`)**: Requires a `ClimateDay` window (exact 24-hour multiples starting at `06:00:00Z`) and `signing_date >= end + 6h` (`12:00Z`) so RCC-ACIS / NWS CLI human-verified daily snowfall is published and SHA-256 replayed.
+- **`precip_phase` (`ParRule::Categorical`)**: Categorical predictions (`dry`/`rain`/`mix`/`snow`, encoded as `0.0`/`1.0`/`2.0`/`3.0` in event readings) over 6-hour-aligned UTC windows (`signing_date >= end + 2h`). Under `Fixed` scoring rules, an exact phase match earns **10 pts** when agreeing with NOAA's forecast phase (`observed == baseline`) or **20 pts** on a phase upset (`observed != baseline`).

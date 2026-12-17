@@ -34,6 +34,8 @@ const ALLOWED_NOAA_HOSTS: &[&str] = &[
     "graphical.weather.gov",
     "digital.weather.gov",
     "www.weather.gov",
+    "noaa-mrms-pds.s3.amazonaws.com",
+    "data.rcc-acis.org",
 ];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -532,6 +534,103 @@ impl XmlFetcher {
     /// The RR7 collector enforces its separate one-request-per-second NWS limit.
     pub(crate) async fn fetch_shef_json(&self, url: &str) -> Result<(u16, String), FetchError> {
         self.fetch_bounded_evidence(url, 8 * 1024 * 1024).await
+    }
+
+    /// Bounded binary GET for NOAA MRMS `.grib2.gz` files on `noaa-mrms-pds.s3.amazonaws.com`.
+    pub async fn fetch_mrms_bytes(&self, url: &str) -> Result<(u16, Vec<u8>), FetchError> {
+        const MRMS_LIMIT: u64 = 16 * 1024 * 1024;
+        let parsed = Url::parse(url).map_err(|_| FetchError::DisallowedUrl { url: redact(url) })?;
+        if !is_allowed_request_url(&parsed) {
+            return Err(FetchError::DisallowedUrl { url: redact(url) });
+        }
+        let response = self
+            .history_client
+            .get(url)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|source| FetchError::Request {
+                url: redact(url),
+                source: source.into(),
+            })?;
+        if !is_allowed_request_url(response.url()) {
+            return Err(FetchError::DisallowedUrl {
+                url: redact(response.url().as_str()),
+            });
+        }
+        let status = response.status();
+        if response
+            .content_length()
+            .is_some_and(|length| length > MRMS_LIMIT)
+        {
+            return Err(FetchError::TooLarge {
+                url: redact(url),
+                limit: MRMS_LIMIT,
+            });
+        }
+        let body = read_limited(
+            response
+                .bytes_stream()
+                .map_err(std::io::Error::other)
+                .into_async_read()
+                .compat(),
+            MRMS_LIMIT,
+            url,
+        )
+        .await?;
+        Ok((status.as_u16(), body))
+    }
+
+    /// Bounded JSON POST for NOAA Regional Climate Center ACIS (`data.rcc-acis.org`).
+    pub async fn post_acis_json(
+        &self,
+        url: &str,
+        payload: String,
+    ) -> Result<(u16, String), FetchError> {
+        const ACIS_LIMIT: u64 = 8 * 1024 * 1024;
+        let parsed = Url::parse(url).map_err(|_| FetchError::DisallowedUrl { url: redact(url) })?;
+        if !is_allowed_request_url(&parsed) {
+            return Err(FetchError::DisallowedUrl { url: redact(url) });
+        }
+        let response = self
+            .history_client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload)
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|source| FetchError::Request {
+                url: redact(url),
+                source: source.into(),
+            })?;
+        if !is_allowed_request_url(response.url()) {
+            return Err(FetchError::DisallowedUrl {
+                url: redact(response.url().as_str()),
+            });
+        }
+        let status = response.status();
+        if response
+            .content_length()
+            .is_some_and(|length| length > ACIS_LIMIT)
+        {
+            return Err(FetchError::TooLarge {
+                url: redact(url),
+                limit: ACIS_LIMIT,
+            });
+        }
+        let body = read_limited(
+            response
+                .bytes_stream()
+                .map_err(std::io::Error::other)
+                .into_async_read()
+                .compat(),
+            ACIS_LIMIT,
+            url,
+        )
+        .await?;
+        let body = String::from_utf8(body).map_err(|_| FetchError::NotUtf8 { url: redact(url) })?;
+        Ok((status.as_u16(), body))
     }
 
     async fn fetch_bounded_evidence(

@@ -459,6 +459,10 @@ proptest! {
                     ValueOptions::Under => has_under = true,
                     ValueOptions::Par => has_par = true,
                     ValueOptions::Over => has_over = true,
+                    ValueOptions::Dry
+                    | ValueOptions::Rain
+                    | ValueOptions::Mix
+                    | ValueOptions::Snow => unreachable!("numeric band returns Under/Par/Over"),
                 }
             }
             prop_assert!(has_under && has_par && has_over);

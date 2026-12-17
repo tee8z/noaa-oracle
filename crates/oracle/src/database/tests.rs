@@ -1413,3 +1413,51 @@ async fn retry_backoff_lease_epoch_ms_recent_publications_and_event_store_guards
     shutdown.cancel();
     bounded(task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn categorical_precip_phase_picks_round_trip_through_sqlite_migration() {
+    let (_dir, database, writer) = open(8).await;
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(writer.run(shutdown.clone()));
+
+    let mut event = create_event_data(4);
+    event.metrics = vec!["precip_phase".into()];
+    event.number_of_values_per_entry = 1;
+    bounded(database.add_event(&event)).await.unwrap();
+
+    let entries: Vec<Entry> = [
+        ValueOptions::Dry,
+        ValueOptions::Rain,
+        ValueOptions::Mix,
+        ValueOptions::Snow,
+    ]
+    .into_iter()
+    .map(|option| Entry {
+        id: Uuid::now_v7(),
+        event_id: event.id,
+        picks: vec![Pick {
+            target: "KORD".into(),
+            metric: "precip_phase".into(),
+            prediction: option,
+            captain: false,
+        }],
+        score: None,
+        base_score: None,
+    })
+    .collect();
+    bounded(database.add_event_entries(event.id, entries.clone()))
+        .await
+        .unwrap();
+
+    for expected in &entries {
+        let stored = database
+            .event_entry(event.id, expected.id)
+            .await
+            .unwrap()
+            .expect("entry stored");
+        assert_eq!(stored.picks, expected.picks);
+    }
+
+    shutdown.cancel();
+    bounded(task).await.unwrap().unwrap();
+}

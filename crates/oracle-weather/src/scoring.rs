@@ -12,14 +12,19 @@ use uuid::Uuid;
 
 use crate::sources::{ParRule, Reading};
 
-/// A prediction relative to the baseline. Serialized as `Over`, `Par`,
-/// `Under` on the wire and `over`, `par`, `under` in storage.
+/// A prediction relative to the baseline (for numeric metrics: `Over`, `Par`,
+/// `Under`), or an explicit precipitation phase (for categorical `precip_phase`:
+/// `Dry`, `Rain`, `Mix`, `Snow`). Stored lowercase in SQLite.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub enum ValueOptions {
     Over,
     /// Matches the baseline within the metric's par rule
     Par,
     Under,
+    Dry,
+    Rain,
+    Mix,
+    Snow,
 }
 
 impl ValueOptions {
@@ -28,13 +33,40 @@ impl ValueOptions {
             Self::Over => "over",
             Self::Par => "par",
             Self::Under => "under",
+            Self::Dry => "dry",
+            Self::Rain => "rain",
+            Self::Mix => "mix",
+            Self::Snow => "snow",
         }
     }
 
     pub fn from_storage(value: &str) -> Option<Self> {
-        [Self::Over, Self::Par, Self::Under]
-            .into_iter()
-            .find(|option| option.as_str() == value)
+        [
+            Self::Over,
+            Self::Par,
+            Self::Under,
+            Self::Dry,
+            Self::Rain,
+            Self::Mix,
+            Self::Snow,
+        ]
+        .into_iter()
+        .find(|option| option.as_str() == value)
+    }
+
+    pub const fn is_categorical(self) -> bool {
+        matches!(self, Self::Dry | Self::Rain | Self::Mix | Self::Snow)
+    }
+
+    pub const fn as_phase(self) -> Option<noaa_oracle_core::precip_phase::PrecipPhase> {
+        use noaa_oracle_core::precip_phase::PrecipPhase;
+        match self {
+            Self::Dry => Some(PrecipPhase::Dry),
+            Self::Rain => Some(PrecipPhase::Rain),
+            Self::Mix => Some(PrecipPhase::Mix),
+            Self::Snow => Some(PrecipPhase::Snow),
+            Self::Over | Self::Par | Self::Under => None,
+        }
     }
 }
 
@@ -361,6 +393,26 @@ pub fn points(prediction: &ValueOptions, rule: ParRule, reading: &Reading) -> u6
     if !baseline.is_finite() || !observed.is_finite() {
         return 0;
     }
+    if rule == ParRule::Categorical {
+        let Some(predicted) = prediction.as_phase() else {
+            return 0;
+        };
+        let (Some(base_phase), Some(obs_phase)) = (
+            noaa_oracle_core::precip_phase::PrecipPhase::from_f64(baseline),
+            noaa_oracle_core::precip_phase::PrecipPhase::from_f64(observed),
+        ) else {
+            return 0;
+        };
+        return if predicted == obs_phase {
+            if obs_phase == base_phase {
+                OVER_OR_UNDER_POINTS
+            } else {
+                PAR_POINTS
+            }
+        } else {
+            0
+        };
+    }
     if rule == ParRule::Rounded {
         baseline = baseline.round();
         observed = observed.round();
@@ -372,6 +424,7 @@ pub fn points(prediction: &ValueOptions, rule: ParRule, reading: &Reading) -> u6
             let difference = (observed - baseline).abs() % 360.0;
             difference.min(360.0 - difference) <= tolerance
         }
+        ParRule::Categorical => unreachable!(),
     };
     match (prediction, observed.partial_cmp(&baseline)) {
         (ValueOptions::Par, _) if par => PAR_POINTS,
@@ -430,6 +483,9 @@ pub fn showdown_points(
         ValueOptions::Under => (((band.lower - miss) / half) * SHOWDOWN_OU_SCALE)
             .clamp(0.0, SHOWDOWN_MAX_BONUS_TENTHS as f64)
             .round() as u64,
+        ValueOptions::Dry | ValueOptions::Rain | ValueOptions::Mix | ValueOptions::Snow => {
+            return 0;
+        }
     };
     let tenths = SHOWDOWN_BASE_TENTHS + bonus_tenths.min(SHOWDOWN_MAX_BONUS_TENTHS);
     if captain {
@@ -1334,5 +1390,48 @@ mod tests {
     fn total_score_preserves_large_base_scores_without_premature_clamping() {
         // i64::MAX as u64 % 10_000 == 5_807; a base_score above that must not clamp to 5_807.
         assert_eq!(total_score(entry_id(1_000), 10_000).unwrap(), 100_000_000);
+    }
+
+    #[test]
+    fn categorical_precip_phase_option_a_scoring() {
+        // Option A: 10 pts when agreeing with NOAA forecast, 20 pts on phase upset, 0 otherwise.
+        let rain_as_forecast = reading(1.0, 1.0); // baseline=Rain, observed=Rain
+        assert_eq!(
+            points(&ValueOptions::Rain, ParRule::Categorical, &rain_as_forecast),
+            OVER_OR_UNDER_POINTS
+        );
+        assert_eq!(
+            points(&ValueOptions::Mix, ParRule::Categorical, &rain_as_forecast),
+            0
+        );
+        assert_eq!(
+            points(&ValueOptions::Par, ParRule::Categorical, &rain_as_forecast),
+            0
+        );
+
+        // Phase upset: NOAA forecast Rain (1.0), observed Snow (3.0) -> 20 pts.
+        let upset_snow = reading(1.0, 3.0);
+        assert_eq!(
+            points(&ValueOptions::Snow, ParRule::Categorical, &upset_snow),
+            PAR_POINTS
+        );
+        assert_eq!(
+            points(&ValueOptions::Rain, ParRule::Categorical, &upset_snow),
+            0
+        );
+
+        // Missing/non-finite readings earn 0.
+        assert_eq!(
+            points(
+                &ValueOptions::Dry,
+                ParRule::Categorical,
+                &reading(f64::NAN, 0.0)
+            ),
+            0
+        );
+        assert_eq!(
+            points(&ValueOptions::Dry, ParRule::Within(0.1), &reading(0.0, 0.0)),
+            0
+        );
     }
 }
