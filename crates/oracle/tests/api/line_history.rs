@@ -49,7 +49,7 @@ async fn line_history_refuses_what_lines_refuses() {
     let test_app = spawn_app(Arc::new(MockWeatherAccess::new())).await;
     for query in [
         "targets=",
-        "targets=KORD&metrics=rain_amt",
+        "targets=KORD&metrics=wind_direction",
         "targets=KORD&source=nope",
         "targets=KORD&window_hours=0",
     ] {

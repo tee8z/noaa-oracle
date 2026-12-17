@@ -36,7 +36,7 @@ use crate::{
         StreakPickOutcome, StreakPrediction, StreakStanding,
     },
     signing::{EventNonce, SigningKey},
-    sources::{OutcomeSource, Reading, SourceError, Sources, noaa},
+    sources::{OutcomeSource, ParRule, Reading, SourceError, Sources, noaa},
     statement::SignedStatement,
 };
 
@@ -441,9 +441,13 @@ impl NewEvent {
         };
         if scoring_rules.uses_lines()
             && let Some(metric) = metrics.iter().find(|metric| {
-                source
-                    .metric(metric)
-                    .is_some_and(|metric| !metric.calibrated)
+                source.metric(metric).is_some_and(|metric| {
+                    if scoring_rules.is_streak() {
+                        !metric.calibrated
+                    } else {
+                        !metric.calibrated && metric.par != ParRule::Categorical
+                    }
+                })
             })
         {
             return Err(EventRejection::NotCalibrated(metric.clone()));
@@ -517,6 +521,7 @@ impl NewEvent {
         earlier: &EventRecord,
         earlier_lines: &[Line],
         window_hours: Option<i64>,
+        line_metrics: &[String],
     ) -> Result<Vec<Line>, EventRejection> {
         let event = earlier.id;
         if earlier.coordinator_pubkey != self.coordinator_pubkey {
@@ -532,7 +537,7 @@ impl NewEvent {
                 requested: self.source.clone(),
             });
         }
-        lines::copy_frozen(earlier_lines, window_hours, &self.locations, &self.metrics).map_err(
+        lines::copy_frozen(earlier_lines, window_hours, &self.locations, line_metrics).map_err(
             |missing| EventRejection::LinesSourceEventMissingLines {
                 event,
                 missing: missing.join(", "),
@@ -1742,7 +1747,9 @@ mod tests {
             ksaw.clone(),
         ];
 
-        let copied = new.lines_from(&mine(earlier()), &frozen, Some(24)).unwrap();
+        let copied = new
+            .lines_from(&mine(earlier()), &frozen, Some(24), &new.metrics)
+            .unwrap();
         assert_eq!(copied, vec![kord, ksaw], "temp_low is not scored");
         assert_eq!(copied[0].lower.to_bits(), (0.1 + 0.2_f64).to_bits());
 
@@ -1751,33 +1758,33 @@ mod tests {
             other => panic!("expected missing lines, got {other:?}"),
         };
         assert_eq!(
-            missing(new.lines_from(&mine(earlier()), &frozen, Some(48))),
+            missing(new.lines_from(&mine(earlier()), &frozen, Some(48), &new.metrics)),
             "KORD/temp_high, KSAW/temp_high",
             "lines of another window length do not count"
         );
         assert_eq!(
-            missing(new.lines_from(&mine(earlier()), &frozen, None)),
+            missing(new.lines_from(&mine(earlier()), &frozen, None, &new.metrics)),
             "KORD/temp_high, KSAW/temp_high"
         );
         assert_eq!(
-            missing(new.lines_from(&mine(earlier()), &frozen[..2], Some(24))),
+            missing(new.lines_from(&mine(earlier()), &frozen[..2], Some(24), &new.metrics)),
             "KSAW/temp_high"
         );
 
         assert!(matches!(
-            new.lines_from(&earlier(), &frozen, Some(24)),
+            new.lines_from(&earlier(), &frozen, Some(24), &new.metrics),
             Err(EventRejection::LinesSourceEventOtherCoordinator(_))
         ));
         let mut fixed = mine(earlier());
         fixed.scoring_rules = ScoringRules::Fixed;
         assert!(matches!(
-            new.lines_from(&fixed, &frozen, Some(24)),
+            new.lines_from(&fixed, &frozen, Some(24), &new.metrics),
             Err(EventRejection::LinesSourceEventNotLines(_))
         ));
         let mut tides = mine(earlier());
         tides.source = "tides".into();
         assert!(matches!(
-            new.lines_from(&tides, &frozen, Some(24)),
+            new.lines_from(&tides, &frozen, Some(24), &new.metrics),
             Err(EventRejection::LinesSourceEventOtherSource { .. })
         ));
     }
@@ -2315,5 +2322,94 @@ mod tests {
                 wind_speed: Some(12),
             })
         );
+    }
+
+    #[test]
+    fn showdown_lines_and_streak_accept_precip_and_reject_categorical_streak() {
+        struct PrecipStations;
+
+        #[async_trait]
+        impl OutcomeSource for PrecipStations {
+            fn id(&self) -> SourceId {
+                noaa::NOAA_WEATHER
+            }
+            fn metrics(&self) -> &'static [Metric] {
+                &[
+                    Metric {
+                        id: noaa::TEMP_HIGH,
+                        par: ParRule::Rounded,
+                        calibrated: true,
+                    },
+                    Metric {
+                        id: noaa::PRECIP_AMT,
+                        par: ParRule::Within(0.1),
+                        calibrated: true,
+                    },
+                    Metric {
+                        id: noaa::SNOW_AMT,
+                        par: ParRule::Within(0.5),
+                        calibrated: true,
+                    },
+                    Metric {
+                        id: noaa::PRECIP_PHASE,
+                        par: ParRule::Categorical,
+                        calibrated: false,
+                    },
+                ]
+            }
+            fn validate_target(&self, _target: &str) -> Result<(), SourceError> {
+                Ok(())
+            }
+            async fn readings(
+                &self,
+                _window: ObservationWindow,
+                _targets: &[String],
+            ) -> Result<Vec<Reading>, SourceError> {
+                Ok(vec![])
+            }
+        }
+
+        let sources = Sources::new(Arc::new(PrecipStations), []);
+        let (_dir, signing_key) = key();
+        let coord = nostr::key::Keys::generate().public_key();
+        let build_precip = |req: CreateEvent| NewEvent::build(req, &sources, &signing_key, coord);
+
+        let mut showdown = event(2, 1);
+        showdown.scoring_rules = Some(ScoringRules::Showdown);
+        showdown.scoring_fields = Some(vec![
+            noaa::TEMP_HIGH.into(),
+            noaa::PRECIP_AMT.into(),
+            noaa::SNOW_AMT.into(),
+            noaa::PRECIP_PHASE.into(),
+        ]);
+        showdown.number_of_values_per_entry = 4;
+        assert!(build_precip(showdown.clone()).is_ok());
+
+        let mut lines_ev = showdown.clone();
+        lines_ev.scoring_rules = Some(ScoringRules::Lines);
+        assert!(build_precip(lines_ev).is_ok());
+
+        // Streak accepts numeric precip_amt, but rejects categorical precip_phase.
+        let mut streak_ok = event(2, 1);
+        streak_ok.scoring_rules = Some(ScoringRules::Streak);
+        streak_ok.scoring_fields = Some(vec![noaa::TEMP_HIGH.into(), noaa::PRECIP_AMT.into()]);
+        streak_ok.number_of_values_per_entry = 1;
+        streak_ok.streak = Some(StreakConfig {
+            total_rounds: 4,
+            round_interval_secs: 24 * 60 * 60,
+            observation_window_secs: 24 * 60 * 60,
+            strikes_allowed: 1,
+            pick_mode: crate::scoring::StreakPickMode::AvoidTail,
+        });
+        streak_ok.end_observation_date = streak_ok.start_observation_date + Duration::days(4);
+        streak_ok.signing_date = streak_ok.end_observation_date + Duration::hours(2);
+        assert!(build_precip(streak_ok.clone()).is_ok());
+
+        let mut streak_phase = streak_ok;
+        streak_phase.scoring_fields = Some(vec![noaa::TEMP_HIGH.into(), noaa::PRECIP_PHASE.into()]);
+        assert!(matches!(
+            build_precip(streak_phase),
+            Err(EventRejection::NotCalibrated(ref m)) if m == noaa::PRECIP_PHASE
+        ));
     }
 }

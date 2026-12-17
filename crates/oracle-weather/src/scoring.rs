@@ -368,6 +368,8 @@ pub enum PickRule {
     Fixed(ParRule),
     Line(Band),
     Showdown(Band),
+    CategoricalLine,
+    CategoricalShowdown,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -670,6 +672,72 @@ pub fn streak_season_complete(
     }
 }
 
+/// Points for one categorical prediction (`precip_phase`) under `lines` rules:
+/// [`LINE_POINTS`] (10) for an exact phase match when both baseline and
+/// observed phases are valid; 0 otherwise.
+pub fn categorical_line_points(prediction: &ValueOptions, reading: &Reading) -> u64 {
+    let (Some(baseline), Some(observed)) = (reading.baseline, reading.observed) else {
+        return 0;
+    };
+    if !baseline.is_finite() || !observed.is_finite() {
+        return 0;
+    }
+    let Some(predicted) = prediction.as_phase() else {
+        return 0;
+    };
+    let (Some(_base_phase), Some(obs_phase)) = (
+        noaa_oracle_core::precip_phase::PrecipPhase::from_f64(baseline),
+        noaa_oracle_core::precip_phase::PrecipPhase::from_f64(observed),
+    ) else {
+        return 0;
+    };
+    if predicted == obs_phase {
+        LINE_POINTS
+    } else {
+        0
+    }
+}
+
+/// Points (in integer tenths) for one categorical prediction (`precip_phase`)
+/// under `showdown` rules: 100 tenths (10.0 pts) for an exact phase match when
+/// observed matches NOAA's baseline phase, or 150 tenths (15.0 pts) for
+/// calling a phase upset (`observed != baseline`), doubled when `captain` is
+/// true. Returns 0 when wrong or either value is missing/invalid.
+pub fn categorical_showdown_points(
+    prediction: &ValueOptions,
+    reading: &Reading,
+    captain: bool,
+) -> u64 {
+    let (Some(baseline), Some(observed)) = (reading.baseline, reading.observed) else {
+        return 0;
+    };
+    if !baseline.is_finite() || !observed.is_finite() {
+        return 0;
+    }
+    let Some(predicted) = prediction.as_phase() else {
+        return 0;
+    };
+    let (Some(base_phase), Some(obs_phase)) = (
+        noaa_oracle_core::precip_phase::PrecipPhase::from_f64(baseline),
+        noaa_oracle_core::precip_phase::PrecipPhase::from_f64(observed),
+    ) else {
+        return 0;
+    };
+    if predicted != obs_phase {
+        return 0;
+    }
+    let tenths = if obs_phase == base_phase {
+        SHOWDOWN_BASE_TENTHS
+    } else {
+        SHOWDOWN_BASE_TENTHS + SHOWDOWN_MAX_BONUS_TENTHS
+    };
+    if captain {
+        tenths * SHOWDOWN_CAPTAIN_MULTIPLIER
+    } else {
+        tenths
+    }
+}
+
 pub fn pick_points(
     prediction: &ValueOptions,
     rule: PickRule,
@@ -680,6 +748,8 @@ pub fn pick_points(
         PickRule::Fixed(rule) => points(prediction, rule, reading),
         PickRule::Line(band) => line_points(prediction, band, reading),
         PickRule::Showdown(band) => showdown_points(prediction, band, reading, captain),
+        PickRule::CategoricalLine => categorical_line_points(prediction, reading),
+        PickRule::CategoricalShowdown => categorical_showdown_points(prediction, reading, captain),
     }
 }
 
@@ -1431,6 +1501,106 @@ mod tests {
         );
         assert_eq!(
             points(&ValueOptions::Dry, ParRule::Within(0.1), &reading(0.0, 0.0)),
+            0
+        );
+    }
+
+    #[test]
+    fn categorical_precip_phase_lines_and_showdown_scoring() {
+        let rain_as_forecast = reading(1.0, 1.0); // baseline=Rain, observed=Rain
+        let upset_snow = reading(1.0, 3.0); // baseline=Rain, observed=Snow
+
+        // Lines rules: exact phase match earns LINE_POINTS (10), wrong earns 0.
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Rain,
+                PickRule::CategoricalLine,
+                &rain_as_forecast,
+                false
+            ),
+            LINE_POINTS
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Snow,
+                PickRule::CategoricalLine,
+                &upset_snow,
+                false
+            ),
+            LINE_POINTS
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Rain,
+                PickRule::CategoricalLine,
+                &upset_snow,
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Par,
+                PickRule::CategoricalLine,
+                &rain_as_forecast,
+                false
+            ),
+            0
+        );
+
+        // Showdown rules: 100 tenths on forecast match, 150 tenths on phase upset, 2x Captain.
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Rain,
+                PickRule::CategoricalShowdown,
+                &rain_as_forecast,
+                false
+            ),
+            SHOWDOWN_BASE_TENTHS
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Rain,
+                PickRule::CategoricalShowdown,
+                &rain_as_forecast,
+                true
+            ),
+            SHOWDOWN_BASE_TENTHS * SHOWDOWN_CAPTAIN_MULTIPLIER
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Snow,
+                PickRule::CategoricalShowdown,
+                &upset_snow,
+                false
+            ),
+            SHOWDOWN_BASE_TENTHS + SHOWDOWN_MAX_BONUS_TENTHS
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Snow,
+                PickRule::CategoricalShowdown,
+                &upset_snow,
+                true
+            ),
+            (SHOWDOWN_BASE_TENTHS + SHOWDOWN_MAX_BONUS_TENTHS) * SHOWDOWN_CAPTAIN_MULTIPLIER
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Dry,
+                PickRule::CategoricalShowdown,
+                &upset_snow,
+                true
+            ),
+            0
+        );
+        assert_eq!(
+            pick_points(
+                &ValueOptions::Dry,
+                PickRule::CategoricalShowdown,
+                &reading(f64::NAN, 0.0),
+                false
+            ),
             0
         );
     }

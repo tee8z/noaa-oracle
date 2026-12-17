@@ -1557,14 +1557,16 @@ async fn lines_events_score_against_the_lines_they_were_created_with() {
     assert_eq!(current["lines"].as_array().unwrap().len(), 6);
     assert_eq!(current["missing"], json!([]));
 
-    let rain = CreateEvent {
-        scoring_fields: Some(vec!["rain_amt".into()]),
+    let direction = CreateEvent {
+        scoring_fields: Some(vec!["wind_direction".into()]),
         scoring_rules: Some(ScoringRules::Lines),
         ..event_at(now)
     };
-    let (status, body) = test_app.create_event(&rain).await;
+    let (status, body) = test_app.create_event(&direction).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(String::from_utf8_lossy(&body).contains("rain_amt cannot be scored against lines"));
+    assert!(
+        String::from_utf8_lossy(&body).contains("wind_direction cannot be scored against lines")
+    );
 
     let create = CreateEvent {
         scoring_rules: Some(ScoringRules::Lines),
