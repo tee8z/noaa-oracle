@@ -35,6 +35,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
+mod acis;
 mod coverage;
 mod derived;
 mod eligibility;
@@ -44,6 +45,7 @@ mod forecast_display_quality;
 mod forecast_quality;
 #[cfg(test)]
 mod legacy;
+mod mrms;
 mod precipitation;
 mod shef;
 
@@ -63,6 +65,16 @@ pub fn fuzz_coverage_receipt(json: &str) {
 /// Fuzzing harness for `precipitation_observations` (SHEF) Parquet KV receipt decoding.
 pub fn fuzz_shef_receipt(json: &str) {
     shef::fuzz_receipt(json);
+}
+
+/// Fuzzing harness for `mrms_precipitation` (MRMS) Parquet KV receipt decoding.
+pub fn fuzz_mrms_receipt(json: &str) {
+    mrms::fuzz_receipt(json);
+}
+
+/// Fuzzing harness for `climate_observations` (ACIS) Parquet KV receipt decoding.
+pub fn fuzz_acis_receipt(json: &str) {
+    acis::fuzz_receipt(json);
 }
 
 /// Fuzzing harness for `noaa_forecast_source:*` and native forecast row decoding.
@@ -248,7 +260,8 @@ const OBSERVATION_SOURCE_COLUMNS: &str = "
            NULL::VARCHAR AS validation_version, NULL::VARCHAR AS raw_text,
            NULL::VARCHAR AS wind_speed_unit_code, NULL::VARCHAR AS wind_direction_unit_code,
            NULL::VARCHAR AS precip_unit_code, NULL::VARCHAR AS metar_type,
-           NULL::VARCHAR AS quality_metrics
+           NULL::VARCHAR AS quality_metrics,
+           NULL::DOUBLE AS latitude, NULL::DOUBLE AS longitude
     WHERE false";
 
 /// A report or forecast issue can reach a snapshot after its validity window.
@@ -539,6 +552,20 @@ pub trait WeatherData: Sync + Send {
     ) -> Result<Vec<String>, Error> {
         Ok(vec![])
     }
+    /// Stations with recent verified MRMS Pass2 hourly precipitation coverage.
+    async fn mrms_precipitation_station_capabilities(
+        &self,
+        _station_ids: Vec<String>,
+    ) -> Result<Vec<String>, Error> {
+        Ok(vec![])
+    }
+    /// Stations with recent verified NOAA RCC-ACIS (NWS CLI) daily snowfall coverage.
+    async fn climate_snow_station_capabilities(
+        &self,
+        _station_ids: Vec<String>,
+    ) -> Result<Vec<String>, Error> {
+        Ok(vec![])
+    }
     async fn observation_data(
         &self,
         req: &ObservationRequest,
@@ -701,7 +728,7 @@ const FORECAST_SOURCE_COLUMNS: &str = "
            NULL::DOUBLE AS liquid_precipitation_amt, NULL::DOUBLE AS snow_amt,
            NULL::DOUBLE AS snow_ratio, NULL::DOUBLE AS ice_amt,
            NULL::VARCHAR AS generated_at, NULL::VARCHAR AS filename,
-           NULL::VARCHAR AS forecast_interval_version, NULL::VARCHAR AS interval_kind, NULL::VARCHAR AS source_url, NULL::VARCHAR AS source_received_at, NULL::VARCHAR AS source_xml_sha256, NULL::VARCHAR AS source_location, NULL::VARCHAR AS source_layouts, NULL::VARCHAR AS quality_status, NULL::VARCHAR AS quality_reason
+           NULL::VARCHAR AS forecast_interval_version, NULL::VARCHAR AS interval_kind, NULL::VARCHAR AS source_url, NULL::VARCHAR AS source_received_at, NULL::VARCHAR AS source_xml_sha256, NULL::VARCHAR AS source_location, NULL::VARCHAR AS source_layouts, NULL::VARCHAR AS quality_status, NULL::VARCHAR AS quality_reason, NULL::VARCHAR AS forecast_weather
     WHERE false";
 
 /// The order a query picks each station and period's row by: the newest
@@ -753,7 +780,7 @@ fn source_forecast_rows_sql(files: &[String], filter: &str) -> String {
             snow_amt,
             snow_ratio,
             ice_amt,
-            forecast_interval_version, interval_kind, source_url, source_received_at, source_xml_sha256, source_location, source_layouts, quality_status, quality_reason
+            forecast_interval_version, interval_kind, source_url, source_received_at, source_xml_sha256, source_location, source_layouts, quality_status, quality_reason, forecast_weather
         FROM ({FORECAST_SOURCE_COLUMNS}
               UNION ALL BY NAME
               SELECT * FROM read_parquet([{}], union_by_name = true, filename = true))
@@ -1110,6 +1137,19 @@ fn forecasts_sql(
         ) END::DOUBLE AS rain_amt,
         s.snow_amt::DOUBLE AS snow_amt,
         i.ice_amt::DOUBLE AS ice_amt,
+        q.total_qpf::DOUBLE AS precip_amt,
+        CASE WHEN q.total_qpf IS NULL THEN NULL
+            WHEN COALESCE(i.ice_amt, 0) > 0
+              OR (COALESCE(s.snow_amt, 0) > 0 AND GREATEST(0, q.total_qpf - COALESCE(s.snow_liquid_amt, 0)) > 0.02)
+            THEN q.total_qpf
+            ELSE 0.0 END::DOUBLE AS mix_amt,
+        CASE WHEN q.total_qpf IS NULL THEN NULL
+            WHEN q.total_qpf = 0 AND COALESCE(s.snow_amt, 0) = 0 AND COALESCE(i.ice_amt, 0) = 0 THEN 'dry'
+            WHEN COALESCE(i.ice_amt, 0) > 0
+              OR (COALESCE(s.snow_amt, 0) > 0 AND GREATEST(0, q.total_qpf - COALESCE(s.snow_liquid_amt, 0)) > 0.02)
+            THEN 'mix'
+            WHEN COALESCE(s.snow_amt, 0) > 0 THEN 'snow'
+            ELSE 'rain' END::VARCHAR AS precip_phase,
         d.rejected_rows::BIGINT AS rejected_rows, d.unverified_rows::BIGINT AS unverified_rows,
         d.temp_low::DOUBLE AS raw_temp_low, d.temp_high::DOUBLE AS raw_temp_high,
         d.humidity_min::DOUBLE AS raw_humidity_min, d.humidity_max::DOUBLE AS raw_humidity_max,
@@ -1354,7 +1394,11 @@ impl WeatherAccess {
                     FILTER (WHERE precip_in IS NOT NULL AND isfinite(precip_in) AND precip_in >= 0)::DOUBLE AS snow_amt,
                 -- Ice: liquid equivalent inches (roughly 1:1)
                 SUM(CASE WHEN precip_type = 'ice' THEN precip_in ELSE 0 END)
-                    FILTER (WHERE precip_in IS NOT NULL AND isfinite(precip_in) AND precip_in >= 0)::DOUBLE AS ice_amt
+                    FILTER (WHERE precip_in IS NOT NULL AND isfinite(precip_in) AND precip_in >= 0)::DOUBLE AS ice_amt,
+                SUM(precip_in)
+                    FILTER (WHERE precip_in IS NOT NULL AND isfinite(precip_in) AND precip_in >= 0)::DOUBLE AS precip_amt,
+                NULL::DOUBLE AS mix_amt,
+                NULL::DOUBLE AS precip_phase
             FROM classified
             {result_time_filter}
             GROUP BY station_id
@@ -1366,7 +1410,11 @@ impl WeatherAccess {
             utc_timestamp_sql(&end_time_expr),
         );
 
-        let precipitation_sql = coverage.as_ref().map(|_| {
+        let provisional_window = match (req.start, req.end) {
+            (Some(start), Some(end)) if start < end => Some((start, end)),
+            _ => None,
+        };
+        let precipitation_sql = (coverage.is_some() || provisional_window.is_some()).then(|| {
             // Reuse the exact immutable file selection and normalization. This
             // branch retains lookback anchors and the accumulation endpoint.
             let prefix = query_sql
@@ -1379,7 +1427,7 @@ impl WeatherAccess {
                 wind_speed IS NOT NULL, wind_direction IS NOT NULL, \
                 ROUND(100.0 * EXP((17.625 * dewpoint_value) / (243.04 + dewpoint_value)) / \
                     EXP((17.625 * temperature_value) / (243.04 + temperature_value)))::BIGINT, \
-                temperature_value IS NOT NULL \
+                temperature_value IS NOT NULL, latitude::DOUBLE, longitude::DOUBLE \
                 FROM classified ORDER BY station_id, generated_at::TIMESTAMPTZ"
             )
         });
@@ -1393,6 +1441,16 @@ impl WeatherAccess {
                     &file_paths,
                     precipitation_sql.as_deref().unwrap(),
                     &coverage,
+                    batches,
+                );
+            }
+            if let Some((start, end)) = provisional_window {
+                return precipitation::apply_provisional(
+                    connection,
+                    &file_paths,
+                    precipitation_sql.as_deref().unwrap(),
+                    start,
+                    end,
                     batches,
                 );
             }
@@ -1758,6 +1816,56 @@ impl WeatherData for WeatherAccess {
         let paths = self.file_access.build_file_paths(files);
         self.query_with_connection("SELECT 1".into(), move |connection, _| {
             Ok(shef::Evidence::read(connection, &paths)?.recent_stations(&station_ids, now))
+        })
+        .await
+    }
+
+    async fn mrms_precipitation_station_capabilities(
+        &self,
+        station_ids: Vec<String>,
+    ) -> Result<Vec<String>, Error> {
+        station_filter(&station_ids)?;
+        let now = OffsetDateTime::now_utc();
+        let req = ObservationRequest {
+            start: Some(now - Duration::hours(6)),
+            end: Some(now),
+            station_ids: station_ids.join(","),
+            temperature_unit: TemperatureUnit::Celsius,
+        };
+        let files = self
+            .file_access
+            .grab_file_names(observation_file_params(&req, now))
+            .await?;
+        let paths = self.file_access.build_file_paths(files);
+        self.query_with_connection("SELECT 1".into(), move |connection, _| {
+            let empty = std::collections::BTreeMap::new();
+            Ok(
+                mrms::Evidence::read(connection, &paths, &empty)?
+                    .recent_stations(&station_ids, now),
+            )
+        })
+        .await
+    }
+
+    async fn climate_snow_station_capabilities(
+        &self,
+        station_ids: Vec<String>,
+    ) -> Result<Vec<String>, Error> {
+        station_filter(&station_ids)?;
+        let now = OffsetDateTime::now_utc();
+        let req = ObservationRequest {
+            start: Some(now - Duration::days(3)),
+            end: Some(now),
+            station_ids: station_ids.join(","),
+            temperature_unit: TemperatureUnit::Celsius,
+        };
+        let files = self
+            .file_access
+            .grab_file_names(observation_file_params(&req, now))
+            .await?;
+        let paths = self.file_access.build_file_paths(files);
+        self.query_with_connection("SELECT 1".into(), move |connection, _| {
+            Ok(acis::Evidence::read(connection, &paths)?.recent_snow_stations(&station_ids, now))
         })
         .await
     }
@@ -2282,6 +2390,9 @@ fn decode_forecasts(
         let rain_amt = doubles(batch, "rain_amt")?;
         let snow_amt = doubles(batch, "snow_amt")?;
         let ice_amt = doubles(batch, "ice_amt")?;
+        let precip_amt = doubles(batch, "precip_amt").ok();
+        let mix_amt = doubles(batch, "mix_amt").ok();
+        let precip_phase = strings(batch, "precip_phase").ok();
         for row in 0..batch.num_rows() {
             let (Some(station_id), Some(date), Some(low), Some(high)) = (
                 station(station_id, row),
@@ -2312,6 +2423,9 @@ fn decode_forecasts(
                 rain_amt: non_negative(double(rain_amt, row)),
                 snow_amt: non_negative(double(snow_amt, row)),
                 ice_amt: non_negative(double(ice_amt, row)),
+                precip_amt: precip_amt.and_then(|c| non_negative(double(c, row))),
+                mix_amt: mix_amt.and_then(|c| non_negative(double(c, row))),
+                precip_phase: precip_phase.and_then(|c| text(c, row)),
             });
         }
     }
@@ -2369,7 +2483,13 @@ pub fn quality_groups(metrics: &[String]) -> Vec<&'static str> {
             "temp_high" | "temp_low" => &["temperature"],
             "humidity" => &["temperature", "dewpoint"],
             "wind_speed" | "wind_direction" => &["wind"],
-            // Phase comes from present weather, or from temperature without it.
+            // MRMS total precip and ACIS/CLI snowfall are verified independently of METAR
+            // rain-gauge (PNO) or present-weather (PWINO) outages.
+            "precip_amt" => &[],
+            // Phase-split liquid metrics (mix_amt, precip_phase) rely on present_weather;
+            // legacy rain_amt / snow_amt retain full precipitation+phase+temperature checks
+            // when falling back to METAR/RR7.
+            "mix_amt" | "precip_phase" => &["present_weather"],
             "rain_amt" | "snow_amt" => &["precipitation", "present_weather", "temperature"],
             _ => &QUALITY_GROUPS,
         };
@@ -2379,7 +2499,9 @@ pub fn quality_groups(metrics: &[String]) -> Vec<&'static str> {
             }
         }
     }
-    if groups.is_empty() {
+    // Preserve empty groups ONLY when every requested metric explicitly requires no METAR group
+    // (e.g. a pure MRMS `precip_amt` event); empty metric list still checks every group.
+    if metrics.is_empty() {
         QUALITY_GROUPS.to_vec()
     } else {
         groups
@@ -2418,6 +2540,9 @@ fn decode_settlement_observations(
         let humidity = integers(batch, "humidity")?;
         let rain_amt = doubles(batch, "rain_amt")?;
         let snow_amt = doubles(batch, "snow_amt")?;
+        let precip_amt = doubles(batch, "precip_amt").ok();
+        let mix_amt = doubles(batch, "mix_amt").ok();
+        let precip_phase = doubles(batch, "precip_phase").ok();
         for row in 0..batch.num_rows() {
             let Some(station_id) = station(station_id, row) else {
                 skipped("settlement observation", row);
@@ -2433,6 +2558,11 @@ fn decode_settlement_observations(
                 humidity: within(integer(humidity, row), 0..=100),
                 rain_amt: non_negative(double(rain_amt, row)),
                 snow_amt: non_negative(double(snow_amt, row)),
+                precip_amt: precip_amt.and_then(|c| non_negative(double(c, row))),
+                mix_amt: mix_amt.and_then(|c| non_negative(double(c, row))),
+                precip_phase: precip_phase.and_then(|c| double(c, row)).filter(|v| {
+                    noaa_oracle_core::precip_phase::PrecipPhase::from_f64(*v).is_some()
+                }),
             });
         }
     }
@@ -2460,6 +2590,9 @@ fn decode_observations(
         let rain_amt = doubles(batch, "rain_amt")?;
         let snow_amt = doubles(batch, "snow_amt")?;
         let ice_amt = doubles(batch, "ice_amt")?;
+        let precip_amt = doubles(batch, "precip_amt").ok();
+        let mix_amt = doubles(batch, "mix_amt").ok();
+        let precip_phase = doubles(batch, "precip_phase").ok();
         for row in 0..batch.num_rows() {
             let (Some(station_id), Some(low), Some(high)) = (
                 station(station_id, row),
@@ -2491,6 +2624,12 @@ fn decode_observations(
                 rain_amt: non_negative(double(rain_amt, row)),
                 snow_amt: non_negative(double(snow_amt, row)),
                 ice_amt: non_negative(double(ice_amt, row)),
+                precip_amt: precip_amt.and_then(|c| non_negative(double(c, row))),
+                mix_amt: mix_amt.and_then(|c| non_negative(double(c, row))),
+                precip_phase: precip_phase
+                    .and_then(|c| double(c, row))
+                    .and_then(noaa_oracle_core::precip_phase::PrecipPhase::from_f64)
+                    .map(|p| p.as_str().to_owned()),
             });
         }
     }
@@ -2599,6 +2738,15 @@ pub struct Forecast {
     pub snow_amt: Option<f64>,
     /// Ice accumulation in inches
     pub ice_amt: Option<f64>,
+    /// Total liquid-equivalent precipitation (rain + melted snow + melted ice) in inches
+    #[serde(default)]
+    pub precip_amt: Option<f64>,
+    /// Liquid equivalent during mixed/freezing precipitation periods in inches
+    #[serde(default)]
+    pub mix_amt: Option<f64>,
+    /// Window precipitation phase (`dry`, `rain`, `mix`, `snow`)
+    #[serde(default)]
+    pub precip_phase: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, ToSchema)]
@@ -2629,6 +2777,15 @@ pub struct Observation {
     pub snow_amt: Option<f64>,
     /// Ice accumulation in inches
     pub ice_amt: Option<f64>,
+    /// Total liquid-equivalent precipitation (rain + melted snow + melted ice) in inches
+    #[serde(default)]
+    pub precip_amt: Option<f64>,
+    /// Liquid equivalent during mixed/freezing precipitation periods in inches
+    #[serde(default)]
+    pub mix_amt: Option<f64>,
+    /// Window precipitation phase (`dry`, `rain`, `mix`, `snow`)
+    #[serde(default)]
+    pub precip_phase: Option<String>,
 }
 
 /// Independently optional measurements for the metrics settlement can score.
@@ -2643,6 +2800,10 @@ pub struct SettlementObservation {
     pub humidity: Option<i64>,
     pub rain_amt: Option<f64>,
     pub snow_amt: Option<f64>,
+    pub precip_amt: Option<f64>,
+    pub mix_amt: Option<f64>,
+    /// Discrete phase code: `0.0=Dry`, `1.0=Rain`, `2.0=Mix`, `3.0=Snow`.
+    pub precip_phase: Option<f64>,
 }
 
 /// A station and metric whose line its surviving reports may already decide.
@@ -2690,6 +2851,13 @@ impl From<Observation> for SettlementObservation {
             humidity: observation.humidity,
             rain_amt: observation.rain_amt,
             snow_amt: observation.snow_amt,
+            precip_amt: observation.precip_amt,
+            mix_amt: observation.mix_amt,
+            precip_phase: observation
+                .precip_phase
+                .as_deref()
+                .and_then(noaa_oracle_core::precip_phase::PrecipPhase::parse)
+                .map(|p| p.as_f64()),
         }
     }
 }

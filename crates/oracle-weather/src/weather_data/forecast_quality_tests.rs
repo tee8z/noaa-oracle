@@ -61,6 +61,7 @@ fn row(begin: i64, finish: i64, values: &[(&str, Option<f64>)]) -> Row {
             .iter()
             .map(|(key, value)| ((*key).into(), *value))
             .collect(),
+        forecast_weather: None,
         forecast_interval_version: Some(VERSION.into()),
         interval_kind: Some(if begin == finish { "instant" } else { "period" }.into()),
         source_url: Some(source.url),
@@ -534,7 +535,7 @@ async fn strict_query_reads_original_native_rows_and_retained_footer_without_tem
         .settlement_forecasts(&request, vec!["KPWM".into()])
         .await
         .unwrap();
-    assert_eq!(result.len(), 7);
+    assert_eq!(result.len(), 10);
     assert_eq!(
         result
             .iter()

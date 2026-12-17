@@ -20,14 +20,15 @@ use crate::{
     heavy::Turns,
     routes::{Audience, ForecastRequest, TemperatureUnit, stations::PUBLIC_FORECAST_HISTORY},
     sources::noaa::{
-        HUMIDITY, RAIN_AMT, SNOW_AMT, TEMP_HIGH, TEMP_LOW, WIND_DIRECTION, WIND_SPEED,
+        HUMIDITY, MIX_AMT, PRECIP_AMT, PRECIP_PHASE, RAIN_AMT, SNOW_AMT, TEMP_HIGH, TEMP_LOW,
+        WIND_DIRECTION, WIND_SPEED,
     },
     weather_data::{ForecastAssessment, ForecastNativeInterval, validate_station_id},
 };
 
 const MAX_STATIONS: usize = 20;
 const MAX_WINDOW: Duration = Duration::days(7);
-const METRICS: [&str; 7] = [
+const METRICS: [&str; 10] = [
     TEMP_HIGH,
     TEMP_LOW,
     WIND_SPEED,
@@ -35,6 +36,9 @@ const METRICS: [&str; 7] = [
     RAIN_AMT,
     SNOW_AMT,
     HUMIDITY,
+    PRECIP_AMT,
+    MIX_AMT,
+    PRECIP_PHASE,
 ];
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -80,12 +84,13 @@ pub enum ObservationPlanningStatus {
     NotAssessed,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrecipitationCapability {
-    /// Recent verified fixed-hour reports exist. Future service is not guaranteed.
+    /// Recent verified reports exist. Future service is not guaranteed.
     RecentlyObserved,
     /// No verified recent evidence was available. This does not mean unsupported.
+    #[default]
     Unknown,
 }
 
@@ -93,6 +98,10 @@ pub enum PrecipitationCapability {
 pub struct StationCapability {
     pub station_id: String,
     pub fixed_hour_precipitation_source: PrecipitationCapability,
+    #[serde(default)]
+    pub mrms_precipitation_source: PrecipitationCapability,
+    #[serde(default)]
+    pub climate_snow_source: PrecipitationCapability,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -189,7 +198,7 @@ impl WindowCompatibilityRequest {
                 .any(|metric| !METRICS.contains(&metric.as_str()))
         {
             return Err(invalid(
-                "metrics must be distinct NOAA metric IDs: temp_high,temp_low,wind_speed,wind_direction,rain_amt,snow_amt,humidity",
+                "metrics must be distinct NOAA metric IDs: temp_high,temp_low,wind_speed,wind_direction,rain_amt,snow_amt,humidity,precip_amt,mix_amt,precip_phase",
             ));
         }
         Ok((stations, metrics))
@@ -234,6 +243,7 @@ fn metric_compatibility(
         WIND_SPEED => "knots",
         WIND_DIRECTION => "degrees_true",
         HUMIDITY => "percent",
+        PRECIP_PHASE => "category",
         _ => "inches",
     };
     MetricCompatibility {
@@ -362,13 +372,19 @@ async fn assess(state: &AppState, key: PlanKey) -> Result<WindowCompatibility, A
         station_ids: stations.join(","),
         temperature_unit: TemperatureUnit::Fahrenheit,
     };
-    let (forecast, capabilities) = tokio::join!(
+    let (forecast, capabilities, mrms_caps, snow_caps) = tokio::join!(
         state
             .weather_db
             .forecast_assessment(&forecast_request, stations.clone()),
         state
             .weather_db
             .precipitation_station_capabilities(stations.clone()),
+        state
+            .weather_db
+            .mrms_precipitation_station_capabilities(stations.clone()),
+        state
+            .weather_db
+            .climate_snow_station_capabilities(stations.clone()),
     );
     let forecast = forecast?;
     let (capabilities, warning) = match capabilities {
@@ -378,6 +394,8 @@ async fn assess(state: &AppState, key: PlanKey) -> Result<WindowCompatibility, A
             (vec![], Some("Recent fixed-hour precipitation capability could not be checked; station support remains unknown".into()))
         }
     };
+    let mrms_caps = mrms_caps.unwrap_or_default();
+    let snow_caps = snow_caps.unwrap_or_default();
     Ok(WindowCompatibility {
         source: "noaa_weather".into(),
         forecasts: stations.iter().flat_map(|station| metrics.iter()
@@ -386,6 +404,12 @@ async fn assess(state: &AppState, key: PlanKey) -> Result<WindowCompatibility, A
         stations: stations.iter().map(|station| StationCapability {
             station_id: station.clone(),
             fixed_hour_precipitation_source: if capabilities.contains(station) {
+                PrecipitationCapability::RecentlyObserved
+            } else { PrecipitationCapability::Unknown },
+            mrms_precipitation_source: if mrms_caps.contains(station) {
+                PrecipitationCapability::RecentlyObserved
+            } else { PrecipitationCapability::Unknown },
+            climate_snow_source: if snow_caps.contains(station) {
                 PrecipitationCapability::RecentlyObserved
             } else { PrecipitationCapability::Unknown },
         }).collect(),

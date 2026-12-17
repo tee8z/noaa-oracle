@@ -134,6 +134,9 @@ fn forecast(station: &str, temp_high: i64, temp_low: i64, wind_speed: i64) -> Fo
         rain_amt: None,
         snow_amt: None,
         ice_amt: None,
+        precip_amt: None,
+        mix_amt: None,
+        precip_phase: None,
     }
 }
 
@@ -153,6 +156,9 @@ fn observation(station: &str, temp_high: f64, temp_low: f64, wind_speed: i64) ->
         rain_amt: None,
         snow_amt: None,
         ice_amt: None,
+        precip_amt: None,
+        mix_amt: None,
+        precip_phase: None,
     }
 }
 

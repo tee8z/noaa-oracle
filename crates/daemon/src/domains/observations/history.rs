@@ -101,6 +101,8 @@ pub struct HistoryCollection {
     pub coverage: ObservationCoverage,
     pub sources: BTreeMap<String, ArchivedResponse>,
     pub precipitation: Option<super::shef::ShefCollection>,
+    pub mrms: Option<super::mrms::MrmsCollection>,
+    pub climate: Option<super::acis::AcisCollection>,
     /// Intervals this run failed to certify, for the next run to request again.
     pub retry: Vec<HistoryQuery>,
 }
@@ -129,6 +131,8 @@ impl HistoryCollection {
             reports: Vec::new(),
             sources: BTreeMap::new(),
             precipitation: None,
+            mrms: None,
+            climate: None,
             // No station list: the next run requests this window for its whole catalog.
             retry: vec![HistoryQuery {
                 stations: Vec::new(),
@@ -293,6 +297,8 @@ async fn collect(
         reports: Vec::new(),
         sources: BTreeMap::new(),
         precipitation: None,
+        mrms: None,
+        climate: None,
         retry: Vec::new(),
         coverage: ObservationCoverage {
             version: "awc-history-v1".into(),

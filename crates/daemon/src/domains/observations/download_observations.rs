@@ -818,6 +818,8 @@ struct ObservationAudit<'a> {
     source_documents: Option<&'a BTreeMap<String, ArchivedResponse>>,
     coverage: Option<&'a ObservationCoverage>,
     precipitation: Option<&'a super::shef::ShefCollection>,
+    mrms: Option<&'a super::mrms::MrmsCollection>,
+    climate: Option<&'a super::acis::AcisCollection>,
     fetched_at: String,
     received: usize,
     out_of_scope: usize,
@@ -839,10 +841,15 @@ fn persist_audit(path: &Path, audit: &ObservationAudit<'_>) -> Result<String, Er
 pub struct ObservationService {
     pub logger: Logger,
     pub fetcher: Arc<XmlFetcher>,
+    mrms_published: super::mrms::PublishedHours,
 }
 impl ObservationService {
     pub fn new(logger: Logger, fetcher: Arc<XmlFetcher>) -> Self {
-        ObservationService { logger, fetcher }
+        ObservationService {
+            logger,
+            fetcher,
+            mrms_published: super::mrms::PublishedHours::default(),
+        }
     }
 
     /// Collect all reports in a bounded history window, preserving successful,
@@ -913,6 +920,20 @@ impl ObservationService {
             )
             .await,
         );
+        history.mrms = Some(
+            super::mrms::collect(
+                self.fetcher.clone(),
+                city_weather,
+                started_at,
+                config.hours,
+                Some(&self.mrms_published),
+            )
+            .await,
+        );
+        history.climate = Some(
+            super::acis::collect(self.fetcher.clone(), city_weather, started_at, config.hours)
+                .await,
+        );
         self.write_history(city_weather, output_path, &history)
     }
 
@@ -951,6 +972,8 @@ impl ObservationService {
             source_documents: Some(&history.sources),
             coverage: Some(&history.coverage),
             precipitation: history.precipitation.as_ref(),
+            mrms: history.mrms.as_ref(),
+            climate: history.climate.as_ref(),
             fetched_at: history.coverage.completed_at.clone(),
             received: history.reports.len(),
             out_of_scope: 0,
@@ -979,6 +1002,8 @@ impl ObservationService {
             source_documents: None,
             coverage: None,
             precipitation: None,
+            mrms: None,
+            climate: None,
             fetched_at: OffsetDateTime::now_utc().format(&Rfc3339)?,
             received: converted_xml.data.metar.len(),
             out_of_scope: 0,
@@ -1056,6 +1081,8 @@ impl ObservationService {
         // `observation_audit` inside the Parquet footer so they are never serialized twice.
         let coverage = audit.coverage.take();
         let precipitation = audit.precipitation.take();
+        let mrms = audit.mrms.take();
+        let climate = audit.climate.take();
         let footer_audit_json = serde_json::to_string(&audit)?;
         let (output, file) = PartialFile::create(output_path)
             .map_err(|e| anyhow!("failed to create parquet file: {}", e))?;
@@ -1075,6 +1102,18 @@ impl ObservationService {
             metadata.push(KeyValue::new(
                 "precipitation_observations".into(),
                 Some(serde_json::to_string(precipitation)?),
+            ));
+        }
+        if let Some(mrms) = mrms {
+            metadata.push(KeyValue::new(
+                "mrms_precipitation".into(),
+                Some(serde_json::to_string(mrms)?),
+            ));
+        }
+        if let Some(climate) = climate {
+            metadata.push(KeyValue::new(
+                "climate_observations".into(),
+                Some(serde_json::to_string(climate)?),
             ));
         }
         let props = parquet_file::properties()
@@ -1271,6 +1310,8 @@ mod precipitation_tests {
             reports,
             sources: BTreeMap::new(),
             precipitation: None,
+            mrms: None,
+            climate: None,
             retry: Vec::new(),
             coverage: ObservationCoverage {
                 version: "awc-history-v1".into(),

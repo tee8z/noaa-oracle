@@ -271,6 +271,7 @@ pub fn fit_lines(
                 ValueOptions::Over => 0,
                 ValueOptions::Par => 1,
                 ValueOptions::Under => 2,
+                _ => unreachable!("Band::outcome only returns Over, Par, or Under"),
             }] += 1;
         }
         Some(Line {

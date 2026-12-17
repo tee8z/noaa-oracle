@@ -208,6 +208,12 @@ pub enum EntryRejection {
     UnknownLocation { entry: Uuid, location: String },
     #[error("entry {entry} picks {field}, which the event does not score")]
     UnscoredField { entry: Uuid, field: String },
+    #[error("entry {entry} uses invalid prediction {prediction} for {field}")]
+    InvalidPrediction {
+        entry: Uuid,
+        field: String,
+        prediction: ValueOptions,
+    },
     #[error("entry {entry} picks {field} at {location:?} twice")]
     DuplicatePick {
         entry: Uuid,
@@ -759,6 +765,14 @@ fn entry_picks(event: &EventRecord, entry: &AddEventEntry) -> Result<Vec<Pick>, 
             return Err(EntryRejection::UnscoredField {
                 entry: entry.id,
                 field: pick.metric.clone(),
+            });
+        }
+        let is_categorical_metric = pick.metric == noaa::PRECIP_PHASE;
+        if is_categorical_metric != pick.prediction.is_categorical() {
+            return Err(EntryRejection::InvalidPrediction {
+                entry: entry.id,
+                field: pick.metric.clone(),
+                prediction: pick.prediction,
             });
         }
         if picks[..index]
@@ -1334,6 +1348,12 @@ pub struct WeatherChoices {
     pub rain_amt: Option<ValueOptions>,
     pub snow_amt: Option<ValueOptions>,
     pub humidity: Option<ValueOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_amt: Option<ValueOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_amt: Option<ValueOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_phase: Option<ValueOptions>,
 }
 
 impl WeatherChoices {
@@ -1346,6 +1366,9 @@ impl WeatherChoices {
             ScoringField::RainAmt => &mut self.rain_amt,
             ScoringField::SnowAmt => &mut self.snow_amt,
             ScoringField::Humidity => &mut self.humidity,
+            ScoringField::PrecipAmt => &mut self.precip_amt,
+            ScoringField::MixAmt => &mut self.mix_amt,
+            ScoringField::PrecipPhase => &mut self.precip_phase,
         }
     }
 
@@ -1394,10 +1417,13 @@ pub enum ScoringField {
     RainAmt,
     SnowAmt,
     Humidity,
+    PrecipAmt,
+    MixAmt,
+    PrecipPhase,
 }
 
 impl ScoringField {
-    pub const ALL: [ScoringField; 7] = [
+    pub const ALL: [ScoringField; 10] = [
         Self::TempHigh,
         Self::TempLow,
         Self::WindSpeed,
@@ -1405,6 +1431,9 @@ impl ScoringField {
         Self::RainAmt,
         Self::SnowAmt,
         Self::Humidity,
+        Self::PrecipAmt,
+        Self::MixAmt,
+        Self::PrecipPhase,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1416,6 +1445,9 @@ impl ScoringField {
             Self::RainAmt => noaa::RAIN_AMT,
             Self::SnowAmt => noaa::SNOW_AMT,
             Self::Humidity => noaa::HUMIDITY,
+            Self::PrecipAmt => noaa::PRECIP_AMT,
+            Self::MixAmt => noaa::MIX_AMT,
+            Self::PrecipPhase => noaa::PRECIP_PHASE,
         }
     }
 
@@ -2106,9 +2138,92 @@ mod tests {
                 format!("\"{}\"", field.as_str())
             );
         }
-        for option in [ValueOptions::Over, ValueOptions::Par, ValueOptions::Under] {
+        for option in [
+            ValueOptions::Over,
+            ValueOptions::Par,
+            ValueOptions::Under,
+            ValueOptions::Dry,
+            ValueOptions::Rain,
+            ValueOptions::Mix,
+            ValueOptions::Snow,
+        ] {
             assert_eq!(ValueOptions::from_storage(option.as_str()), Some(option));
         }
+    }
+
+    #[test]
+    fn validates_categorical_vs_numeric_predictions() {
+        let mut request = event(2, 1);
+        let start = time::macros::datetime!(2030-01-15 00:00 UTC);
+        request.start_observation_date = start;
+        request.end_observation_date = start + Duration::hours(24);
+        request.signing_date = request.end_observation_date + Duration::hours(2);
+        request.number_of_values_per_entry = 2;
+        let mut event = record(build(request).unwrap());
+        event.metrics = vec![
+            ScoringField::TempHigh.as_str().into(),
+            ScoringField::PrecipPhase.as_str().into(),
+        ];
+        let now = event.start_observation_date - Duration::HOUR;
+
+        let make_entry = |temp_pred: ValueOptions, phase_pred: ValueOptions| AddEventEntry {
+            id: Uuid::now_v7(),
+            event_id: event.id,
+            picks: vec![
+                Pick {
+                    target: "KORD".into(),
+                    metric: "temp_high".into(),
+                    prediction: temp_pred,
+                    captain: false,
+                },
+                Pick {
+                    target: "KORD".into(),
+                    metric: "precip_phase".into(),
+                    prediction: phase_pred,
+                    captain: false,
+                },
+            ],
+            expected_observations: vec![],
+            captain: None,
+        };
+
+        assert!(
+            validate_entries(
+                &event,
+                vec![
+                    make_entry(ValueOptions::Over, ValueOptions::Snow),
+                    make_entry(ValueOptions::Par, ValueOptions::Mix),
+                ],
+                now,
+            )
+            .is_ok()
+        );
+
+        // Numeric pick on categorical metric is rejected.
+        assert!(matches!(
+            validate_entries(
+                &event,
+                vec![
+                    make_entry(ValueOptions::Over, ValueOptions::Over),
+                    make_entry(ValueOptions::Par, ValueOptions::Dry),
+                ],
+                now,
+            ),
+            Err(EntryRejection::InvalidPrediction { .. })
+        ));
+
+        // Categorical pick on numeric metric is rejected.
+        assert!(matches!(
+            validate_entries(
+                &event,
+                vec![
+                    make_entry(ValueOptions::Rain, ValueOptions::Dry),
+                    make_entry(ValueOptions::Par, ValueOptions::Snow),
+                ],
+                now,
+            ),
+            Err(EntryRejection::InvalidPrediction { .. })
+        ));
     }
 
     #[test]

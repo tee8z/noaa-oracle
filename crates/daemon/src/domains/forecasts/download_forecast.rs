@@ -70,6 +70,7 @@ pub struct WeatherForecast {
     pub ice_amt_unit_code: String,
     pub twelve_hour_probability_of_precipitation: Option<i64>,
     pub twelve_hour_probability_of_precipitation_unit_code: String,
+    pub forecast_weather: Option<String>,
     pub provenance: ForecastProvenance,
 }
 
@@ -138,6 +139,7 @@ pub struct Forecast {
     pub source_layouts: Option<String>,
     pub quality_status: Option<String>,
     pub quality_reason: Option<String>,
+    pub forecast_weather: Option<String>,
 }
 
 impl TryFrom<WeatherForecast> for Forecast {
@@ -218,6 +220,7 @@ impl TryFrom<WeatherForecast> for Forecast {
             ),
             quality_reason: (!val.provenance.problems.is_empty())
                 .then(|| val.provenance.problems.join("; ")),
+            forecast_weather: val.forecast_weather,
         };
         Ok(parquet)
     }
@@ -420,6 +423,7 @@ pub fn create_forecast_schema() -> Result<Type, parquet::errors::ParquetError> {
             optional_forecast_text("source_layouts")?,
             optional_forecast_text("quality_status")?,
             optional_forecast_text("quality_reason")?,
+            optional_forecast_text("forecast_weather")?,
         ])
         .build()
 }
@@ -544,12 +548,87 @@ impl TryFrom<Dwml> for HashMap<String, Vec<WeatherForecast>> {
                             twelve_hour_probability_of_precipitation: None,
                             twelve_hour_probability_of_precipitation_unit_code: Units::Percent
                                 .to_string(),
+                            forecast_weather: None,
                             provenance: ForecastProvenance {
                                 location: location.location_key.clone(),
                                 ..Default::default()
                             },
                         });
                     add_native_value(row, range, reading, index)?;
+                }
+            }
+            if let Some(wx) = &parameters.weather
+                && let Some(ranges) = time_layouts.get(&wx.time_layout)
+                && wx.conditions.len() == ranges.len()
+            {
+                for (index, range) in ranges.iter().enumerate() {
+                    let begin = range.start_time.to_offset(UtcOffset::UTC);
+                    let end = range
+                        .end_time
+                        .unwrap_or(range.start_time)
+                        .to_offset(UtcOffset::UTC);
+                    let mut tags = std::collections::BTreeSet::new();
+                    for val in &wx.conditions[index].values {
+                        if let Some(wt) = val.weather_type.as_deref()
+                            && let Some(tag) =
+                                noaa_oracle_core::precip_phase::normalize_ndfd_weather_type(wt)
+                        {
+                            tags.insert(tag);
+                        }
+                    }
+                    if tags.is_empty() {
+                        continue;
+                    }
+                    let tag_str = tags.into_iter().collect::<Vec<_>>().join(",");
+                    let row = station
+                        .entry((begin, end))
+                        .or_insert_with(|| WeatherForecast {
+                            station_id: station_id.clone(),
+                            station_name: String::new(),
+                            latitude: location.point.latitude.clone(),
+                            longitude: location.point.longitude.clone(),
+                            generated_at,
+                            begin_time: begin,
+                            end_time: end,
+                            max_temp: None,
+                            min_temp: None,
+                            temperature_unit_code: Units::Fahrenheit.to_string(),
+                            wind_speed: None,
+                            wind_speed_unit_code: Units::Knots.to_string(),
+                            wind_direction: None,
+                            wind_direction_unit_code: Units::DegreesTrue.to_string(),
+                            relative_humidity_max: None,
+                            relative_humidity_min: None,
+                            relative_humidity_unit_code: Units::Percent.to_string(),
+                            liquid_precipitation_amt: None,
+                            liquid_precipitation_unit_code: Units::Inches.to_string(),
+                            snow_amt: None,
+                            snow_amt_unit_code: Units::Inches.to_string(),
+                            snow_ratio: None,
+                            snow_ratio_unit_code: Units::Percent.to_string(),
+                            ice_amt: None,
+                            ice_amt_unit_code: Units::Inches.to_string(),
+                            twelve_hour_probability_of_precipitation: None,
+                            twelve_hour_probability_of_precipitation_unit_code: Units::Percent
+                                .to_string(),
+                            forecast_weather: None,
+                            provenance: ForecastProvenance {
+                                location: location.location_key.clone(),
+                                ..Default::default()
+                            },
+                        });
+                    row.forecast_weather = Some(tag_str.clone());
+                    row.provenance.layouts.insert(
+                        "forecast_weather".into(),
+                        NativeValueProvenance {
+                            layout: range.key.clone(),
+                            start: range.start_time.format(&Rfc3339)?,
+                            end: range.end_time.map(|e| e.format(&Rfc3339)).transpose()?,
+                            index,
+                            value: tag_str,
+                            units: "category".into(),
+                        },
+                    );
                 }
             }
         }
@@ -1083,7 +1162,7 @@ impl StationLookup {
 fn get_url(city_weather: &CityWeather) -> Result<String, Error> {
     let (begin, end) = request_window(OffsetDateTime::now_utc())?;
     Ok(format!(
-        "https://graphical.weather.gov/xml/sample_products/browser_interface/ndfdXMLclient.php?listLatLon={}&product=time-series&begin={begin}&end={end}&Unit=e&maxt=maxt&mint=mint&wspd=wspd&wdir=wdir&pop12=pop12&qpf=qpf&snow=snow&snowratio=snowratio&iceaccum=iceaccum&maxrh=maxrh&minrh=minrh",
+        "https://graphical.weather.gov/xml/sample_products/browser_interface/ndfdXMLclient.php?listLatLon={}&product=time-series&begin={begin}&end={end}&Unit=e&maxt=maxt&mint=mint&wspd=wspd&wdir=wdir&pop12=pop12&qpf=qpf&snow=snow&snowratio=snowratio&iceaccum=iceaccum&wx=wx&maxrh=maxrh&minrh=minrh",
         city_weather.get_coordinates_url(),
     ))
 }
@@ -1211,6 +1290,7 @@ mod mutant_tests {
             ice_amt_unit_code: Units::Inches.to_string(),
             twelve_hour_probability_of_precipitation: None,
             twelve_hour_probability_of_precipitation_unit_code: Units::Percent.to_string(),
+            forecast_weather: None,
             provenance: ForecastProvenance {
                 location: "point1".into(),
                 ..Default::default()

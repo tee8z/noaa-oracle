@@ -16,7 +16,7 @@ fn availability_sql(
             "wind_speed" => "wind_speed",
             "wind_direction" => "wind_direction",
             "humidity" => "relative_humidity_max",
-            "rain_amt" => "liquid_precipitation_amt",
+            "rain_amt" | "precip_amt" | "mix_amt" | "precip_phase" => "liquid_precipitation_amt",
             "snow_amt" => "snow_amt",
             _ => {
                 return Err(Error::ForecastQuality {

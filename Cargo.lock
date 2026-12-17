@@ -3227,10 +3227,12 @@ name = "noaa-oracle-core"
 version = "2.10.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "log",
  "proptest",
  "serde",
  "serde-xml-rs",
+ "serde_json",
  "time",
  "toml",
 ]
