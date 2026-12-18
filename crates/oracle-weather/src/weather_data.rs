@@ -4876,11 +4876,12 @@ mod tests {
         "/../../e2e/fixtures/weather_data/2026-01-17/forecasts_2026-01-17T17:16:19.76658783Z.parquet"
     );
 
-    /// DuckDB buffers about a megabyte of a streaming result ahead of the
-    /// reader, so the first million rows (eight megabytes) reach the decoder
-    /// before the row that raises the error is computed.
-    const FAILS_MID_STREAM: &str = "SELECT CASE WHEN i < 1000000 THEN i
-        ELSE error('failed mid-stream') END AS i FROM range(2000000) t(i)";
+    /// DuckDB buffers up to `streaming_buffer_size` (10 MiB by default in
+    /// DuckDB 2.0) ahead of the reader, so the first three million rows
+    /// (24 megabytes) reach the decoder before the row that raises the error
+    /// is computed.
+    const FAILS_MID_STREAM: &str = "SELECT CASE WHEN i < 3000000 THEN i
+        ELSE error('failed mid-stream') END AS i FROM range(4000000) t(i)";
 
     #[tokio::test]
     async fn a_query_failing_mid_stream_returns_its_error() {

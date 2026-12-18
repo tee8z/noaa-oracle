@@ -29,7 +29,7 @@
 
         # DuckDB library version. Keep in step with the `duckdb` crate in
         # crates/oracle-weather/Cargo.toml: duckdb-rs 1.MMmmpp.x binds DuckDB MM.mm.pp.
-        duckdbVersion = "1.5.5";
+        duckdbVersion = "2.0.1";
 
         # Architecture-specific DuckDB download
         duckdbArch = if system == "aarch64-linux" then "arm64"
@@ -39,13 +39,13 @@
                      else throw "Unsupported system: ${system}";
 
         duckdbUrl = if pkgs.stdenv.hostPlatform.isDarwin
-          then "https://github.com/duckdb/duckdb/releases/download/v${duckdbVersion}/libduckdb-${duckdbArch}.zip"
-          else "https://github.com/duckdb/duckdb/releases/download/v${duckdbVersion}/libduckdb-linux-${duckdbArch}.zip";
+          then "https://github.com/duckdb/duckdb/releases/download/v${duckdbVersion}/duckdb-shared-libs-${duckdbArch}.tar.gz"
+          else "https://github.com/duckdb/duckdb/releases/download/v${duckdbVersion}/duckdb-shared-libs-linux-${duckdbArch}.tar.gz";
 
         # SHA256 hashes for each architecture (nix-prefetch-url output)
         duckdbSha256 = {
-          "x86_64-linux" = "1fvsdrvgv65k9f79c88q6800rw0baaiai1g6mcjlmn2ph4wcxf0z";
-          "aarch64-linux" = "174fiybszvkrgdiv8ymgdwdvvd446lkg88l30n5482zf0pqgdr5b";
+          "x86_64-linux" = "17kn0q6v62jz58i0d2g8wwqd1ajdawm3mwk17cj3llzd5xhh4mg2";
+          "aarch64-linux" = "14w5qsrbwbisasz26f0f6lxv7zvhh1wxral3ylqybx96096qn7l1";
           # Darwin hashes - will need to be updated if macOS support is needed
           "x86_64-darwin" = "0000000000000000000000000000000000000000000000000000";
           "aarch64-darwin" = "0000000000000000000000000000000000000000000000000000";
@@ -61,10 +61,8 @@
             sha256 = duckdbSha256;
           };
 
-          nativeBuildInputs = [ pkgs.unzip ];
-
           unpackPhase = ''
-            unzip $src
+            tar -xzf $src
           '';
 
           installPhase = ''

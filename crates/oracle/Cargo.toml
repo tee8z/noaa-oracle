@@ -79,7 +79,7 @@ uuid = { version = "1.26", features = ["v7", "serde"] }
 async-trait = "0.1"
 
 [dev-dependencies]
-duckdb = "1.10505"
+duckdb = "1.20001"
 proptest.workspace = true
 # Paused time for tests of waits measured in minutes.
 tokio = { workspace = true, features = ["test-util"] }

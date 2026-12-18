@@ -45,7 +45,7 @@ pub fn raw_data_content(now: OffsetDateTime) -> Markup {
     let (start, end) = yesterday(now);
     html! {
         div id="raw-data" class="box raw-data" data-duckdb-module=(assets::DUCKDB_JS.url) {
-            h2 class="title is-5" { "NOAA forecast and observation data" }
+            h1 class="title is-5" { "NOAA forecast and observation data" }
             p class="muted is-size-7 mb-3" {
                 "Load the parquet files for a window, then query them with DuckDB in your browser. "
                 "Forecast files are several MB each; a full day is over 100 MB."
@@ -65,8 +65,8 @@ pub fn raw_data_content(now: OffsetDateTime) -> Markup {
                     label class="checkbox" { input id="observations" type="checkbox" checked; " Observations" }
                     label class="checkbox" { input id="forecasts" type="checkbox" checked; " Forecasts" }
                 }
-                button id="submit" class="button is-link is-small" data-needs-db disabled {
-                    span class="icon" { (download_icon()) }
+                button id="submit" type="button" class="button is-link is-small" data-needs-db disabled {
+                    span class="icon" aria-hidden="true" { (download_icon()) }
                     span { "Load files" }
                 }
             }
@@ -77,11 +77,11 @@ pub fn raw_data_content(now: OffsetDateTime) -> Markup {
                     div class="column is-full-mobile is-half-desktop" {
                         div class="schema-box" {
                             div class="schema-header" {
-                                span class="schema-title" { (title) }
+                                label class="schema-title" for=(format!("{table}-schema")) { (title) }
                                 span id=(format!("{table}-status")) class="tag is-small ml-2" { "Empty" }
                             }
-                            div id=(format!("{table}-loading")) class="schema-loading" {
-                                span class="loader mr-2" {}
+                            div id=(format!("{table}-loading")) class="schema-loading" role="status" {
+                                span class="loader mr-2" aria-hidden="true" {}
                                 "Loading " (table) "…"
                             }
                             textarea id=(format!("{table}-schema")) class="schema-content is-size-7" readonly
@@ -110,24 +110,25 @@ pub fn raw_data_content(now: OffsetDateTime) -> Markup {
                     "SELECT * FROM observations ORDER BY station_id, generated_at DESC LIMIT 200"
                 }
                 p class="help" {
-                    "DuckDB SQL. Tables: observations, forecasts. "
-                    a href="https://duckdb.org/docs/sql/introduction" { "Query documentation" }
+                    "DuckDB SQL. Tables: observations, forecasts. Press Ctrl+Enter (Cmd+Enter on Mac) to run. "
+                    a href="https://duckdb.org/docs/sql/introduction" rel="noopener noreferrer" { "Query documentation" }
                 }
             }
 
             div class="buttons are-small" {
-                button id="runQuery" class="button is-link" data-needs-db disabled {
-                    span class="icon" { (play_icon()) }
+                button id="runQuery" type="button" class="button is-link" data-needs-db disabled {
+                    span class="icon" aria-hidden="true" { (play_icon()) }
                     span { "Run query" }
                 }
-                button id="downloadCsv" class="button is-link" disabled {
-                    span class="icon" { (download_icon()) }
+                button id="downloadCsv" type="button" class="button is-link" disabled {
+                    span class="icon" aria-hidden="true" { (download_icon()) }
                     span { "Download CSV" }
                 }
-                button id="clearQuery" class="button" { "Clear" }
+                button id="clearQuery" type="button" class="button" { "Clear results" }
             }
 
-            div class="query-result-wrapper" id="queryResult-container" {}
+            p id="query-result-summary" class="raw-result-summary" role="status" {}
+            div class="query-result-wrapper" id="queryResult-container" tabindex="0" role="region" aria-label="Query results" {}
         }
     }
 }

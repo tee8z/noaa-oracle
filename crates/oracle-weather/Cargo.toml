@@ -31,7 +31,7 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["json"] }
 
 # Weather data (parquet files queried in-process)
-duckdb = "1.10505"
+duckdb = "1.20001"
 
 # Provenance verification (SHEF/forecast source receipts)
 base64 = "0.23"

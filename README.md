@@ -47,7 +47,7 @@ just build
 
 ### Without Nix
 
-The oracle-weather crate links against the DuckDB C library. Find the required DuckDB version in the `duckdb` line of `crates/oracle-weather/Cargo.toml`. Download that release (for example `libduckdb-linux-amd64.zip`) from [DuckDB releases](https://github.com/duckdb/duckdb/releases) and point to it:
+The oracle-weather crate links against the DuckDB C library. Find the required DuckDB version in the `duckdb` line of `crates/oracle-weather/Cargo.toml`. Download that release (for example `duckdb-shared-libs-linux-amd64.tar.gz`) from [DuckDB releases](https://github.com/duckdb/duckdb/releases) and point to it:
 
 ```bash
 # Extract and set environment variables

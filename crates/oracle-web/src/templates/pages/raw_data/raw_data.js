@@ -109,8 +109,14 @@ async function initRawDataPage() {
     downloadButton.addEventListener("click", downloadCsv);
   }
 
-  // Setup drag-to-scroll for query results
-  setupDragScroll("queryResult-container");
+  const customQuery = document.getElementById("customQuery");
+  if (customQuery) {
+    customQuery.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        runQuery(event);
+      }
+    });
+  }
 
   // Files are large (a day of forecasts is over 100 MB), so nothing
   // downloads until the reader asks.
@@ -355,6 +361,7 @@ function loadTable(tableName, queryResult) {
   const headerRow = table.createTHead().insertRow();
   for (const name of lastResult.names) {
     const header = document.createElement("th");
+    header.scope = "col";
     header.textContent = name;
     headerRow.appendChild(header);
   }
@@ -366,12 +373,24 @@ function loadTable(tableName, queryResult) {
     });
   }
   tableParentDiv.appendChild(table);
+  setResultSummary(
+    rows.length === 0
+      ? "Query returned 0 rows."
+      : rows.length === 1
+        ? "1 row returned."
+        : `${rows.length} rows returned.`,
+  );
 
   // Enable download button when table is loaded
   const downloadButton = document.getElementById("downloadCsv");
   if (downloadButton) {
     downloadButton.disabled = false;
   }
+}
+
+function setResultSummary(text) {
+  const summary = document.getElementById("query-result-summary");
+  if (summary) summary.textContent = text;
 }
 
 // A value as text: nulls empty, times in ISO 8601 UTC, large integers exact.
@@ -389,9 +408,13 @@ function displayQueryErr(err) {
   const parentElement = document.getElementById(`queryResult-container`);
   if (!parentElement) return;
 
+  setResultSummary("");
   deleteErr();
   const errorDiv = document.createElement("div");
   errorDiv.id = "error";
+  if (typeof errorDiv.setAttribute === "function") {
+    errorDiv.setAttribute("role", "alert");
+  }
   errorDiv.textContent = err;
   errorDiv.classList.add("notification", "is-danger", "is-light");
   parentElement.appendChild(errorDiv);
@@ -409,6 +432,7 @@ function clearQuerys(event) {
   lastResult = null;
   deleteTable("queryResult");
   deleteErr();
+  setResultSummary("");
   // Disable download button when clearing
   const downloadButton = document.getElementById("downloadCsv");
   if (downloadButton) {
@@ -469,49 +493,6 @@ function deleteTable(tableName) {
   if (parentElement && childElement) {
     parentElement.removeChild(childElement);
   }
-}
-
-function setupDragScroll(containerId) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-
-  let isDown = false;
-  let startX;
-  let scrollLeft;
-
-  container.addEventListener("mousedown", (e) => {
-    // Only start drag if clicking on the container or table (not on interactive elements)
-    if (
-      e.target.tagName === "A" ||
-      e.target.tagName === "BUTTON" ||
-      e.target.tagName === "INPUT"
-    ) {
-      return;
-    }
-    isDown = true;
-    container.classList.add("dragging");
-    startX = e.pageX - container.offsetLeft;
-    scrollLeft = container.scrollLeft;
-    e.preventDefault();
-  });
-
-  container.addEventListener("mouseleave", () => {
-    isDown = false;
-    container.classList.remove("dragging");
-  });
-
-  container.addEventListener("mouseup", () => {
-    isDown = false;
-    container.classList.remove("dragging");
-  });
-
-  container.addEventListener("mousemove", (e) => {
-    if (!isDown) return;
-    e.preventDefault();
-    const x = e.pageX - container.offsetLeft;
-    const walk = (x - startX) * 1.5; // Multiply for faster scrolling
-    container.scrollLeft = scrollLeft - walk;
-  });
 }
 
 // Example query buttons carry their SQL in data-query (the server renders

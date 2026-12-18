@@ -3,9 +3,12 @@ use maud::{Markup, html};
 /// Light/dark switch. CSS shows the icon for the current theme.
 pub fn theme_toggle() -> Markup {
     html! {
-        button #theme-toggle type="button" class="button is-small" title="Switch between light and dark" {
-            span #theme-icon-light class="icon" { (sun_icon()) }
-            span #theme-icon-dark class="icon" { (moon_icon()) }
+        button #theme-toggle type="button" class="button is-small"
+            aria-label="Switch between light and dark theme"
+            aria-pressed="false"
+            title="Switch between light and dark" {
+            span #theme-icon-light class="icon" aria-hidden="true" { (sun_icon()) }
+            span #theme-icon-dark class="icon" aria-hidden="true" { (moon_icon()) }
         }
     }
 }

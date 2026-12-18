@@ -497,10 +497,6 @@ pub async fn update_data(
     }
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the rejection is returned straight to axum; boxing it only adds an allocation"
-)]
 fn json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|error| bad_request(format!("invalid JSON body: {error}")))
 }

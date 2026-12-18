@@ -41,7 +41,7 @@ oxc = { version = "=0.151.0", default-features = false, features = ["codegen", "
 sha2 = "0.11"
 
 [dev-dependencies]
-duckdb = "1.10505"
+duckdb = "1.20001"
 flate2 = "1.1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tower = { version = "0.5", features = ["util"] }

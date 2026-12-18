@@ -105,7 +105,16 @@ fn past_week(comparisons: &[ForecastComparison], days: &str) -> Markup {
                     }
                 }
             }
-            p class="forecast-note" { "Each cell: observed, then " span class="fcst" { "forecast" } "." }
+            p class="forecast-note" {
+                "Each cell: observed, then " span class="fcst" { "forecast" }
+                ". Accuracy key: "
+                span class="delta is-close" { "≤3" }
+                " / "
+                span class="delta is-off" { "4–6" }
+                " / "
+                span class="delta is-far" { ">6" }
+                "."
+            }
         }
     }
 }

@@ -216,7 +216,7 @@ fn station_row(weather: &WeatherDisplay, context: &WeatherContext) -> Markup {
             }
             div class="wx-forecast"
                 data-load-error="Couldn't load the forecast and history." {
-                p class="wx-loading" { span class="loader" {} " Loading forecast and history…" }
+                p class="wx-loading" role="status" { span class="loader" aria-hidden="true" {} " Loading forecast and history…" }
             }
         }
     }

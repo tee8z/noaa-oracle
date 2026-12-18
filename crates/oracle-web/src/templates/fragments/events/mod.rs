@@ -112,7 +112,7 @@ pub fn events_section(page: &EventsPage) -> Markup {
     let filters = page.filters;
     html! {
         section id="events" class="box" {
-            h2 class="title is-5" { "Oracle events" }
+            h1 class="title is-5" { "Oracle events" }
             form class="event-filters" action="/events" method="get"
                 hx-get="/events" hx-target="#events" hx-swap="outerHTML"
                 hx-trigger="change" hx-push-url="true" {
@@ -182,7 +182,7 @@ pub fn events_list(page: &EventsPage) -> Markup {
                 }
             }
             @if filters.before.is_some() || page.older.is_some() {
-                nav class="ev-pages" aria-label="Pages" {
+                nav class="ev-pages" aria-label="Events pagination" {
                     @if filters.before.is_some() {
                         (page_link(filters.page(None), "Newest events"))
                     }
