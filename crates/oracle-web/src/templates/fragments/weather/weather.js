@@ -3,7 +3,7 @@
 // close what they are reading. A station opened from the map survives the
 // refresh (hx-preserve), so the map keeps refreshing.
 function weatherBusy(section) {
-  return section.querySelector("details.wx-station[open], #weather-search:focus");
+  return section.querySelector("details.wx-station[open], #weather-search:focus, #weather-list :focus");
 }
 
 // Read the loaded panel, rather than the last clicked pin: a failed or

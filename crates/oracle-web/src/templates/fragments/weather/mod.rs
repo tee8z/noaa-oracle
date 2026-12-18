@@ -193,7 +193,7 @@ pub fn weather_section(weather: &[WeatherDisplay], context: &WeatherContext) -> 
             hx-sync="this:drop"
             class="box weather" {
             div class="weather-head" {
-                h2 class="title is-5" { "Current weather" }
+                h1 class="title is-5" { "Current weather" }
                 (view_tabs(context))
             }
             @if let Some(first) = weather.first() {
@@ -252,6 +252,14 @@ fn period_note(period: &ObservationPeriod, now: OffsetDateTime) -> Markup {
                     }
                     "so differences stay grey: some hours of reports can't be judged against a whole day's forecast."
                 }
+            } @else {
+                " ("
+                span class="delta is-close" { "≤3°" }
+                " / "
+                span class="delta is-off" { "4–6°" }
+                " / "
+                span class="delta is-far" { ">6°" }
+                ")"
             }
         }
     }

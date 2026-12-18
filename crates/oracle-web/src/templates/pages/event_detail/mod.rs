@@ -114,7 +114,7 @@ fn event_unavailable_content(event_id: Uuid) -> Markup {
 fn event_problem(heading: &str, message: Markup) -> Markup {
     html! {
         section class="box" {
-            h2 class="title is-5" { (heading) }
+            h1 class="title is-5" { (heading) }
             p { (message) }
             a href="/events" class="button is-small mt-3"
               hx-get="/events" hx-target="#main-content" hx-push-url="true" {
@@ -180,10 +180,10 @@ pub fn event_detail_content(
                hx-get="/events"
                hx-target="#main-content"
                hx-push-url="true" {
-                span class="icon" { (back_icon()) }
+                span class="icon" aria-hidden="true" { (back_icon()) }
                 span { "Events" }
             }
-            h2 class="title is-4 mb-0" { "Event " code { (truncate_id(&event.id.to_string())) } }
+            h1 class="title is-4 mb-0" { "Event " code { (truncate_id(&event.id.to_string())) } }
             (status_tag(event.status))
             @if event.unlisted {
                 span class="tag" title="Not on the events list; reachable by its link" {
@@ -196,7 +196,7 @@ pub fn event_detail_content(
 
         div class="event-grid" {
             section class="box" {
-                h3 class="title is-6" { "Event" }
+                h2 class="title is-6" { "Event" }
                 dl class="facts" {
                     dt { "Event ID" } dd { code { (event.id.to_string()) } }
                     dt { "Locations" }
@@ -229,7 +229,7 @@ pub fn event_detail_content(
             }
 
             section class="box" {
-                h3 class="title is-6" { "Timeline" }
+                h2 class="title is-6" { "Timeline" }
                 dl class="facts" {
                     dt { "Observation window" }
                     dd {
@@ -245,7 +245,7 @@ pub fn event_detail_content(
             }
 
             section class="box" {
-                h3 class="title is-6" { "Entries" }
+                h2 class="title is-6" { "Entries" }
                 div class="entry-stats" {
                     div { span class="entry-stat" { (event.entries.len()) } span class="muted" { "Entries" } }
                     div { span class="entry-stat" { (event.total_allowed_entries) } span class="muted" { "Allowed" } }
@@ -254,7 +254,7 @@ pub fn event_detail_content(
             }
 
             section class="box attestation" {
-                h3 class="title is-6" { "Attestation" }
+                h2 class="title is-6" { "Attestation" }
                 dl class="facts" {
                     dt { "Outcomes" } dd { (event.outcomes_count) }
                     dt { "Nonce point" } dd { code class="key" { (event.nonce_point) } }
@@ -266,21 +266,21 @@ pub fn event_detail_content(
 
         @if !event.weather.is_empty() {
             section class="box" {
-                h3 class="title is-6" { "Weather" }
+                h2 class="title is-6" { "Weather" }
                 (weather_comparison_table(&event.weather, provisional(event, now)))
             }
         }
 
         @if !event.lines.is_empty() {
             section class="box" {
-                h3 class="title is-6" { "Par lines" }
+                h2 class="title is-6" { "Par lines" }
                 (lines_table(&event.lines, &event.readings))
             }
         }
 
         @if !event.entries.is_empty() && event.status != EventStatus::Live {
             section class="box" {
-                h3 class="title is-6" { "Entries" }
+                h2 class="title is-6" { "Entries" }
                 (entries_table(
                     event,
                     usize::try_from(event.number_of_places_win).unwrap_or(0),
@@ -327,15 +327,15 @@ fn lines_table(lines: &[EventLineView], readings: &[Reading]) -> Markup {
             "falls inside the band, both ends included; Over above it, Under below. Each band "
             "was fitted so that over its past windows the three came out about equally often."
         }
-        div class="table-container" {
+        div class="table-container" tabindex="0" role="region" aria-label="Par lines" {
             table class="table is-fullwidth is-narrow lines-table" {
                 thead {
                     tr {
-                        th { "Location" }
-                        th { "Metric" }
-                        th { "Par (observed − forecast)" }
-                        th { "Par now" }
-                        th { "Fitted on" }
+                        th scope="col" { "Location" }
+                        th scope="col" { "Metric" }
+                        th scope="col" { "Par (observed − forecast)" }
+                        th scope="col" { "Par now" }
+                        th scope="col" { "Fitted on" }
                     }
                 }
                 tbody {
@@ -412,14 +412,14 @@ fn weather_comparison_table(weather: &[EventWeatherView], provisional: Option<&s
         values::Settled::Final
     };
     html! {
-        div class="table-container" {
+        div class="table-container" tabindex="0" role="region" aria-label="Event weather comparison" {
             table class="table is-fullwidth is-narrow event-weather" {
                 thead {
                     tr {
-                        th { "Station" }
-                        th { "High" }
-                        th { "Low" }
-                        th { "Max wind" }
+                        th scope="col" { "Station" }
+                        th scope="col" { "High" }
+                        th scope="col" { "Low" }
+                        th scope="col" { "Max wind" }
                     }
                 }
                 tbody {
@@ -439,6 +439,14 @@ fn weather_comparison_table(weather: &[EventWeatherView], provisional: Option<&s
             "Each cell: observed and observed − forecast, then " span class="fcst" { "forecast" } ". — means no report in the window."
             @if let Some(reason) = provisional {
                 " " (reason)
+            } @else {
+                " ("
+                span class="delta is-close" { "≤3" }
+                " / "
+                span class="delta is-off" { "4–6" }
+                " / "
+                span class="delta is-far" { ">6" }
+                ")"
             }
         }
     }
@@ -523,13 +531,13 @@ fn entries_list(
                 @if signed { (no_score) } @else { "No entry has scored yet." }
             }
         }
-        div class="table-container" {
+        div class="table-container" tabindex="0" role="region" aria-label="Event entries" {
             table class="table is-fullwidth is-narrow" {
                 thead {
                     tr {
-                        th { "Rank" }
-                        th { "Entry ID" }
-                        th class="has-text-right" { "Points" }
+                        th scope="col" { "Rank" }
+                        th scope="col" { "Entry ID" }
+                        th scope="col" class="has-text-right" { "Points" }
                     }
                 }
                 tbody {
@@ -937,7 +945,7 @@ mod tests {
             event_detail_content(&pending, pending.signing_date, SettlementQuality::Unsigned)
                 .into_string();
         let notice = html.find("role=\"status\"").expect("visible status notice");
-        let weather = html.find(">Weather</h3>").expect("stored weather retained");
+        let weather = html.find(">Weather</h2>").expect("stored weather retained");
         assert!(notice < weather, "{html}");
         assert!(html.contains("Not signed."), "{html}");
         for warning in ["role=\"alert\"", "blocked", "review", "verif", "reports"] {

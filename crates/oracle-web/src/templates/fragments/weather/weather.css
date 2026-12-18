@@ -160,8 +160,8 @@
     margin-top: 0.25rem;
 }
 
-/* Phones: each station becomes a small card with labelled values. */
-@media screen and (max-width: 768px) {
+/* Phones and narrow tablets: each station becomes a card with labelled values. */
+@media screen and (max-width: 960px) {
     .wx-header {
         display: none;
     }
@@ -188,8 +188,9 @@
     .wx-wind { grid-area: wind; }
     .wx-humidity { grid-area: humidity; }
     .wx-rain { grid-area: rain; }
+    .wx-snow { grid-column: 1; }
 
-    /* Snow is shown on phones only when some fell. */
+    /* Snow is shown on narrow screens only when some fell. */
     .wx-snow:has(.is-zero, .is-missing) {
         display: none;
     }
@@ -210,15 +211,34 @@
     }
 }
 
+@media (pointer: coarse), screen and (max-width: 768px) {
+    #weather-search {
+        font-size: 1rem;
+    }
+}
+
+@media (pointer: coarse) {
+    .weather-views a {
+        min-height: 44px;
+    }
+
+    .map-off a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 0.35rem;
+    }
+}
+
 /* ---------- Map ---------- */
 .map-wrapper {
     --map-land: #d8e3ee;
-    --map-border: #74879b;
+    --map-border: #526478;
     --map-focus: #142a46;
     position: relative;
     width: 100%;
     padding: 0.5rem;
-    border: 1px solid #9aadc0;
+    border: 1px solid #64748b;
     border-radius: 0.65rem;
     background: #f2f6fb;
 }
@@ -317,6 +337,17 @@
     stroke-dasharray: 2 1.5;
 }
 
+[data-theme="dark"] .t-none .pin-dot {
+    stroke: #cbd5e1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .wx-name strong::before,
+    .pin-dot {
+        transition: none;
+    }
+}
+
 .map-legend {
     display: flex;
     flex-wrap: wrap;
@@ -338,6 +369,10 @@
     height: 0.8rem;
     border-radius: 50%;
     border: 1px solid var(--pin-ring);
+}
+
+[data-theme="dark"] .swatch {
+    border-color: rgba(255, 255, 255, 0.45);
 }
 
 .swatch.t-none {

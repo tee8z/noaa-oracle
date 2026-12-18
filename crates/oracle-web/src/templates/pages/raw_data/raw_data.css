@@ -76,15 +76,24 @@ textarea.schema-content {
     resize: vertical;
 }
 
+.raw-result-summary {
+    margin: 0.25rem 0 0.5rem;
+    font-size: 0.8rem;
+    color: var(--muted);
+}
+
+.raw-result-summary:empty {
+    display: none;
+}
+
 .query-result-wrapper {
     overflow-x: auto;
     max-width: 100%;
-    cursor: grab;
 }
 
-.query-result-wrapper.dragging {
-    cursor: grabbing;
-    user-select: none;
+.query-result-wrapper:focus-visible {
+    outline: 2px solid var(--bulma-link);
+    outline-offset: 2px;
 }
 
 .query-result-wrapper table {
@@ -97,4 +106,32 @@ textarea.schema-content {
     max-width: 300px;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+[data-theme="dark"] #raw-data #error.notification.is-danger.is-light {
+    background: #3b1219;
+    color: #fecdd3;
+    border: 1px solid #9f1239;
+}
+
+@media (pointer: coarse), screen and (max-width: 768px) {
+    #start,
+    #end,
+    #customQuery {
+        font-size: 1rem;
+    }
+}
+
+@media (pointer: coarse) {
+    #raw-data .buttons .button,
+    #submit {
+        min-height: 44px;
+    }
+
+    .raw-kinds .checkbox {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        min-height: 44px;
+    }
 }

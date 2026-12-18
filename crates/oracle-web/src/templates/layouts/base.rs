@@ -50,20 +50,22 @@ pub fn base(config: &PageConfig, content: Markup) -> Markup {
                 }
             }
             body {
+                a href="#main-content" class="skip-link" { "Skip to main content" }
                 div class="container site" {
                     header class="site-header" {
                         a href="/" class="site-title" { "4cast Truth Oracle" }
                         div class="site-actions" {
                             (theme_toggle())
-                            a href="/docs" class="button is-small" { "API docs" }
+                            a href="/docs" class="button is-small site-docs" { "API docs" }
                             a href="https://github.com/tee8z/noaa-oracle" class="site-github"
+                              rel="noopener noreferrer"
                               aria-label="Source on GitHub" {
                                 (github_icon())
                             }
                         }
                     }
                     (tabs(config.current_page, false))
-                    main id="main-content" {
+                    main id="main-content" tabindex="-1" {
                         (content)
                     }
                 }

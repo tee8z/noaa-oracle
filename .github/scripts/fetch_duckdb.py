@@ -13,13 +13,20 @@ import hashlib
 import io
 import re
 import sys
+import tarfile
 import urllib.request
-import zipfile
 from pathlib import Path
 
 NIX32 = "0123456789abcdfghijklmnpqrsvwxyz"
 ARCHES = {"x86_64-linux": "amd64", "aarch64-linux": "arm64"}
-MEMBERS = ("libduckdb.so", "duckdb.h", "duckdb_extension.h")
+MEMBERS = (
+    "libduckdb.so",
+    "duckdb.h",
+    "duckdb_v2.h",
+    "duckdb_extension.h",
+    "duckdb_extension_v2.h",
+    "duckdb_static_extension.h",
+)
 
 
 def nix32_decode(text: str, size: int = 32) -> bytes:
@@ -56,7 +63,7 @@ def main() -> None:
     version, expected = pinned(system)
     url = (
         f"https://github.com/duckdb/duckdb/releases/download/v{version}/"
-        f"libduckdb-linux-{ARCHES[system]}.zip"
+        f"duckdb-shared-libs-linux-{ARCHES[system]}.tar.gz"
     )
     with urllib.request.urlopen(url, timeout=120) as response:
         archive = response.read()
@@ -66,9 +73,12 @@ def main() -> None:
             f"{url}: sha256 {actual.hex()} does not match flake.nix ({expected.hex()})"
         )
     destination.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
         for member in MEMBERS:
-            (destination / member).write_bytes(bundle.read(member))
+            extracted = bundle.extractfile(member)
+            if extracted is None:
+                raise SystemExit(f"{url}: missing expected member {member}")
+            (destination / member).write_bytes(extracted.read())
     (destination / "libduckdb.so").chmod(0o755)
     print(f"DuckDB {version} ({system}) verified at {destination}")
 

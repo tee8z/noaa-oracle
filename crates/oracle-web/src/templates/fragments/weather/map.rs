@@ -188,7 +188,7 @@ pub(super) fn weather_map(weather: &[WeatherDisplay], context: &WeatherContext) 
                 }
             }
             p id="map-station-loading" class="htmx-indicator map-loading" role="status" {
-                span class="loader" {} " Loading station…"
+                span class="loader" aria-hidden="true" {} " Loading station…"
             }
             // The five-minute refresh replaces the map but keeps the open
             // station.
