@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "2.10.0"
+version = "2.10.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "noaa-oracle-core"
-version = "2.10.0"
+version = "2.10.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3252,7 +3252,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oracle"
-version = "2.10.0"
+version = "2.10.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "oracle-weather"
-version = "2.10.0"
+version = "2.10.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "oracle-web"
-version = "2.10.0"
+version = "2.10.1"
 dependencies = [
  "async-trait",
  "axum",

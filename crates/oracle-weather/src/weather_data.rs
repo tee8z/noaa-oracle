@@ -309,6 +309,20 @@ const LONG_READ_THREADS: usize = 2;
 /// pool and the process's resident memory with a second one.
 const FILE_CACHE_OFF: &str = "SET enable_external_file_cache = false;";
 
+/// DuckDB bundles its own jemalloc, so glibc's `malloc_trim` cannot reclaim
+/// arenas DuckDB holds after queries finish. Enable jemalloc background
+/// purging and lower the flush thresholds from DuckDB 2.0's 128 MiB / 512 MiB
+/// defaults so freed query memory returns to the kernel promptly.
+const ALLOCATOR_TUNING: &str = "SET allocator_background_threads = true; \
+     SET allocator_flush_threshold = '32MiB'; \
+     SET allocator_bulk_deallocation_flush_threshold = '64MiB';";
+
+/// DuckDB 2.0 raised the per-connection streaming result buffer from ~1 MiB
+/// to 10 MiB. Keep it at 1 MiB so streaming decoders bound queued rows.
+/// Because `streaming_buffer_size` is connection-local, cloned connections
+/// must apply it too.
+const STREAMING_BUFFER_LIMIT: &str = "SET streaming_buffer_size = '1MiB';";
+
 /// Where DuckDB writes what a query cannot hold within its memory limit.
 /// Its default, `.tmp` in the working directory, is read-only where the
 /// oracle runs, so a query that outgrew its limit failed instead ("Failed to
@@ -1703,44 +1717,47 @@ fn clone_query_connection(
     };
     let connection = root.try_clone()?;
     *database = Some((opened, root));
+    drop(database);
+    connection.execute_batch(STREAMING_BUFFER_LIMIT)?;
+    Ok(connection)
+}
+
+fn open_configured_connection(
+    memory_limit: &str,
+    threads: usize,
+    parquet_metadata_cache: bool,
+) -> Result<Connection, duckdb::Error> {
+    let connection = Connection::open_in_memory()?;
+    let metadata_cache = if parquet_metadata_cache {
+        " SET GLOBAL parquet_metadata_cache = true;"
+    } else {
+        ""
+    };
+    connection.execute_batch(&format!(
+        "SET memory_limit = '{memory_limit}'; SET threads = {threads}; SET async_threads = {threads};
+         {FILE_CACHE_OFF}
+         {ALLOCATOR_TUNING}
+         {STREAMING_BUFFER_LIMIT}
+         INSTALL parquet; LOAD parquet;{metadata_cache}{}",
+        spill_setting()
+    ))?;
     Ok(connection)
 }
 
 fn open_database() -> Result<Connection, duckdb::Error> {
-    let connection = Connection::open_in_memory()?;
-    connection.execute_batch(&format!(
-        "SET memory_limit = '{QUERIES_MEMORY_LIMIT}'; SET threads = {QUERIES_THREADS};
-         {FILE_CACHE_OFF}
-         INSTALL parquet; LOAD parquet; SET parquet_metadata_cache = true;{}",
-        spill_setting()
-    ))?;
-    Ok(connection)
+    open_configured_connection(QUERIES_MEMORY_LIMIT, QUERIES_THREADS, true)
 }
 
 /// A fresh in-memory database for one long read (see
 /// [`LONG_READ_MEMORY_LIMIT`]).
 fn open_long_read_connection() -> Result<Connection, duckdb::Error> {
-    let connection = Connection::open_in_memory()?;
-    connection.execute_batch(&format!(
-        "SET memory_limit = '{LONG_READ_MEMORY_LIMIT}'; SET threads = {LONG_READ_THREADS};
-         {FILE_CACHE_OFF}
-         INSTALL parquet; LOAD parquet;{}",
-        spill_setting()
-    ))?;
-    Ok(connection)
+    open_configured_connection(LONG_READ_MEMORY_LIMIT, LONG_READ_THREADS, false)
 }
 
 /// A fresh in-memory database with bounded memory and threads, for work
 /// apart from queries.
 fn open_connection() -> Result<Connection, duckdb::Error> {
-    let connection = Connection::open_in_memory()?;
-    connection.execute_batch(&format!(
-        "SET memory_limit = '{QUERY_MEMORY_LIMIT}'; SET threads = {QUERY_THREADS};
-         {FILE_CACHE_OFF}
-         INSTALL parquet; LOAD parquet;{}",
-        spill_setting()
-    ))?;
-    Ok(connection)
+    open_configured_connection(QUERY_MEMORY_LIMIT, QUERY_THREADS, false)
 }
 #[async_trait]
 impl WeatherData for WeatherAccess {
@@ -2916,13 +2933,80 @@ mod tests {
         let spill = SPILL_DIRECTORY.get().expect("spill directory set");
         assert!(spill.ends_with(std::process::id().to_string()));
         assert_eq!(spill.parent().unwrap().file_name().unwrap(), "duckdb-spill");
-        for connection in [open_connection().unwrap(), open_database().unwrap()] {
+        for connection in [
+            open_connection().unwrap(),
+            open_database().unwrap(),
+            open_long_read_connection().unwrap(),
+        ] {
             let setting: String = connection
                 .query_row("SELECT current_setting('temp_directory')", [], |row| {
                     row.get(0)
                 })
                 .unwrap();
             assert_eq!(std::path::Path::new(&setting), spill.as_path());
+        }
+    }
+
+    #[test]
+    fn connections_apply_duckdb_memory_and_allocator_limits() {
+        let shared_pool = Mutex::new(None);
+        let cloned = clone_query_connection(&shared_pool).unwrap();
+        let cases = [
+            (
+                "open_database",
+                open_database().unwrap(),
+                QUERIES_THREADS,
+                "1.4 GiB",
+                "true",
+            ),
+            ("cloned_query", cloned, QUERIES_THREADS, "1.4 GiB", "true"),
+            (
+                "open_long_read",
+                open_long_read_connection().unwrap(),
+                LONG_READ_THREADS,
+                "953.6 MiB",
+                "false",
+            ),
+            (
+                "open_connection",
+                open_connection().unwrap(),
+                QUERY_THREADS,
+                "1.4 GiB",
+                "false",
+            ),
+        ];
+        for (name, connection, expected_threads, expected_memory, expected_metadata_cache) in cases
+        {
+            let setting = |key: &str| -> String {
+                connection
+                    .query_row(
+                        &format!("SELECT current_setting('{key}')::VARCHAR"),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(setting("memory_limit"), expected_memory, "{name}");
+            assert_eq!(
+                setting("parquet_metadata_cache"),
+                expected_metadata_cache,
+                "{name}"
+            );
+            assert_eq!(setting("threads"), expected_threads.to_string(), "{name}");
+            assert_eq!(
+                setting("async_threads"),
+                expected_threads.to_string(),
+                "{name}"
+            );
+            assert_eq!(setting("enable_external_file_cache"), "false", "{name}");
+            assert_eq!(setting("allocator_background_threads"), "true", "{name}");
+            assert_eq!(setting("allocator_flush_threshold"), "32MiB", "{name}");
+            assert_eq!(
+                setting("allocator_bulk_deallocation_flush_threshold"),
+                "64.0 MiB",
+                "{name}"
+            );
+            assert_eq!(setting("streaming_buffer_size"), "1.0 MiB", "{name}");
         }
     }
 
@@ -4876,10 +4960,10 @@ mod tests {
         "/../../e2e/fixtures/weather_data/2026-01-17/forecasts_2026-01-17T17:16:19.76658783Z.parquet"
     );
 
-    /// DuckDB buffers up to `streaming_buffer_size` (10 MiB by default in
-    /// DuckDB 2.0) ahead of the reader, so the first three million rows
-    /// (24 megabytes) reach the decoder before the row that raises the error
-    /// is computed.
+    /// DuckDB buffers up to `streaming_buffer_size` (1 MiB via
+    /// [`STREAMING_BUFFER_LIMIT`], down from DuckDB 2.0's 10 MiB default)
+    /// ahead of the reader, so the first three million rows (24 megabytes)
+    /// reach the decoder before the row that raises the error is computed.
     const FAILS_MID_STREAM: &str = "SELECT CASE WHEN i < 3000000 THEN i
         ELSE error('failed mid-stream') END AS i FROM range(4000000) t(i)";
 

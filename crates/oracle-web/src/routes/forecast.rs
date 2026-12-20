@@ -7,7 +7,7 @@
 //! gets an error with a retry instead of an empty table.
 
 use super::QuerySchedule;
-use std::{sync::Arc, time::Duration as StdDuration};
+use std::{collections::HashMap, sync::Arc, time::Duration as StdDuration};
 
 use futures::stream::{self, StreamExt};
 use log::{error, info};
@@ -167,34 +167,137 @@ pub async fn warm_caches<S: WebState>(state: &Arc<S>) {
         })
         .await;
     let airports = super::weather::default_airports();
-    let details = airports.len() * calendars.len();
-    let jobs: Vec<_> = calendars
-        .into_iter()
-        .flat_map(|calendar| {
-            airports
-                .iter()
-                .map(move |station| (station.clone(), calendar))
-        })
-        .collect();
-    stream::iter(jobs)
-        .for_each_concurrent(WARM_CONCURRENCY, |(station_id, calendar)| async move {
-            let Some(_turn) = state.background_turn().await else {
-                return;
-            };
-            match build(state, &station_id, calendar, QuerySchedule::Serial).await {
-                Ok(html) => {
-                    let key = cache_key(&station_id, calendar, OffsetDateTime::now_utc());
-                    state.cache_forecast(key, html, generation)
-                }
-                Err(error) => error!("warming the forecast detail for {station_id}: {error}"),
-            }
-            release_freed_memory_now_and_then();
-        })
-        .await;
+    let mut details = 0;
+    for calendar in calendars {
+        let Some(warmed) = warm_calendar(state, &airports, calendar, generation).await else {
+            return;
+        };
+        details += warmed;
+    }
     info!(
         "warmed {rows} weather views and {details} forecast details in {:.1}s",
         started.elapsed().as_secs_f64()
     );
+}
+
+/// Warms every default airport's forecast detail for one `calendar` in three
+/// batched queries (coming forecasts, past forecasts, past daily observations)
+/// instead of three queries per station. Each query takes its own background
+/// heavy turn so processing passes can preempt between queries and overlap
+/// stays bounded to one query at a time. Returns `None` if shutdown interrupted
+/// waiting for a turn.
+async fn warm_calendar<S: WebState>(
+    state: &Arc<S>,
+    airports: &[String],
+    calendar: Calendar,
+    generation: u64,
+) -> Option<usize> {
+    let mut stations = Vec::with_capacity(airports.len());
+    for station_id in airports {
+        if !stations.iter().any(|seen| seen == station_id) {
+            stations.push(station_id.clone());
+        }
+    }
+    if stations.is_empty() {
+        return Some(0);
+    }
+    let station_ids = stations.join(",");
+
+    let (now, today, coming_rows) = {
+        let _turn = state.background_turn().await?;
+        let now = OffsetDateTime::now_utc();
+        let today = calendar.date_of(now);
+        let request = coming_days_request(&station_ids, today, calendar);
+        let result = state
+            .weather_db()
+            .calendar_forecasts(&request, stations.clone(), calendar)
+            .await;
+        release_freed_memory_now_and_then();
+        match result {
+            Ok(rows) => (now, today, rows),
+            Err(error) => {
+                error!(
+                    "warming coming forecast details for {}: {error}",
+                    calendar.name()
+                );
+                return Some(0);
+            }
+        }
+    };
+
+    let (past_req, observed_req) = past_week_requests(&station_ids, today, now, calendar);
+
+    let past_rows = {
+        let _turn = state.background_turn().await?;
+        let result = state
+            .weather_db()
+            .calendar_forecasts(&past_req, stations.clone(), calendar)
+            .await;
+        release_freed_memory_now_and_then();
+        match result {
+            Ok(rows) => rows,
+            Err(error) => {
+                error!(
+                    "warming past forecast details for {}: {error}",
+                    calendar.name()
+                );
+                return Some(0);
+            }
+        }
+    };
+
+    let observed_rows = {
+        let _turn = state.background_turn().await?;
+        let result = state
+            .weather_db()
+            .calendar_daily_observations(&observed_req, stations.clone(), calendar)
+            .await;
+        release_freed_memory_now_and_then();
+        match result {
+            Ok(rows) => rows,
+            Err(error) => {
+                error!(
+                    "warming forecast detail observations for {}: {error}",
+                    calendar.name()
+                );
+                return Some(0);
+            }
+        }
+    };
+
+    let mut coming_by_station = group_by_station(coming_rows, |row| row.station_id.as_str());
+    let mut past_by_station = group_by_station(past_rows, |row| row.station_id.as_str());
+    let observed_by_station = group_by_station(observed_rows, |row| row.station_id.as_str());
+
+    let place = calendar.place();
+    for station_id in &stations {
+        let coming = format_coming_days(
+            coming_by_station.remove(station_id).unwrap_or_default(),
+            today,
+        );
+        let past = format_past_week(
+            past_by_station.remove(station_id).unwrap_or_default(),
+            observed_by_station
+                .get(station_id)
+                .map_or(&[], Vec::as_slice),
+            today,
+        );
+        let html = forecast_detail(station_id, &past, &coming, &place).into_string();
+        state.cache_forecast(cache_key(station_id, calendar, now), html, generation);
+    }
+    Some(stations.len())
+}
+
+fn group_by_station<T>(rows: Vec<T>, station: impl Fn(&T) -> &str) -> HashMap<String, Vec<T>> {
+    let mut grouped: HashMap<String, Vec<T>> = HashMap::new();
+    for row in rows {
+        if let Some(bucket) = grouped.get_mut(station(&row)) {
+            bucket.push(row);
+        } else {
+            grouped.insert(station(&row).to_owned(), vec![row]);
+        }
+    }
+    grouped
 }
 
 async fn build<S: WebState>(
@@ -215,6 +318,29 @@ async fn build<S: WebState>(
     Ok(forecast_detail(station_id, &past, &coming, &calendar.place()).into_string())
 }
 
+fn coming_days_request(station_ids: &str, today: Date, calendar: Calendar) -> ForecastRequest {
+    let tomorrow = today + Duration::days(1);
+    ForecastRequest {
+        start: Some(calendar.start_of(tomorrow)),
+        end: Some(calendar.start_of(tomorrow + Duration::days(7))),
+        generated_start: None,
+        generated_end: None,
+        station_ids: station_ids.to_string(),
+        temperature_unit: TemperatureUnit::Fahrenheit,
+    }
+}
+
+fn format_coming_days(forecasts: Vec<Forecast>, today: Date) -> Vec<ForecastDisplay> {
+    let tomorrow = (today + Duration::days(1)).to_string();
+    let mut days: Vec<_> = forecasts
+        .into_iter()
+        .filter(|forecast| day(&forecast.date).is_some_and(|date| date >= tomorrow.as_str()))
+        .map(display)
+        .collect();
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+    days
+}
+
 /// The latest forecast for the seven days after today, oldest first. Today's
 /// forecast sits in the past-week table's "Today so far" row, so it is not
 /// repeated here.
@@ -224,27 +350,64 @@ async fn coming_days<S: WebState>(
     today: Date,
     calendar: Calendar,
 ) -> Result<Vec<ForecastDisplay>, weather_data::Error> {
-    let tomorrow = today + Duration::days(1);
-    let request = ForecastRequest {
-        start: Some(calendar.start_of(tomorrow)),
-        end: Some(calendar.start_of(tomorrow + Duration::days(7))),
-        generated_start: None,
-        generated_end: None,
-        station_ids: station_id.to_string(),
-        temperature_unit: TemperatureUnit::Fahrenheit,
-    };
+    let request = coming_days_request(station_id, today, calendar);
     let forecasts = state
         .weather_db()
         .calendar_forecasts(&request, vec![station_id.to_string()], calendar)
         .await?;
-    let tomorrow = tomorrow.to_string();
+    Ok(format_coming_days(forecasts, today))
+}
+
+fn past_week_requests(
+    station_ids: &str,
+    today: Date,
+    now: OffsetDateTime,
+    calendar: Calendar,
+) -> (ForecastRequest, ObservationRequest) {
+    let first = today - Duration::days(7);
+    let (start, end) = (
+        calendar.start_of(first),
+        calendar.start_of(today + Duration::days(1)),
+    );
+    let forecasts = ForecastRequest {
+        start: Some(start),
+        end: Some(end),
+        generated_start: Some(start - Duration::days(1)),
+        generated_end: Some(now),
+        station_ids: station_ids.to_string(),
+        temperature_unit: TemperatureUnit::Fahrenheit,
+    };
+    let observations = ObservationRequest {
+        start: Some(start),
+        end: Some(now.min(end - Duration::nanoseconds(1))),
+        station_ids: station_ids.to_string(),
+        temperature_unit: TemperatureUnit::Fahrenheit,
+    };
+    (forecasts, observations)
+}
+
+fn format_past_week(
+    forecasts: Vec<Forecast>,
+    observed: &[DailyObservation],
+    today: Date,
+) -> Vec<ForecastComparison> {
+    let first = (today - Duration::days(7)).to_string();
+    let today = today.to_string();
     let mut days: Vec<_> = forecasts
         .into_iter()
-        .filter(|forecast| day(&forecast.date).is_some_and(|date| date >= tomorrow.as_str()))
-        .map(display)
+        .filter(|forecast| {
+            day(&forecast.date).is_some_and(|date| date >= first.as_str() && date <= today.as_str())
+        })
+        .map(|forecast| {
+            let observed = observed
+                .iter()
+                .find(|observed| day(&observed.date) == day(&forecast.date));
+            let so_far = day(&forecast.date) == Some(today.as_str());
+            comparison(forecast, observed, so_far)
+        })
         .collect();
-    days.sort_by(|a, b| a.date.cmp(&b.date));
-    Ok(days)
+    days.sort_by(|a, b| b.date.cmp(&a.date));
+    days
 }
 
 /// Today so far and the seven complete days before it: each period's latest
@@ -257,25 +420,7 @@ async fn past_week<S: WebState>(
     calendar: Calendar,
     schedule: QuerySchedule,
 ) -> Result<Vec<ForecastComparison>, weather_data::Error> {
-    let first = today - Duration::days(7);
-    let (start, end) = (
-        calendar.start_of(first),
-        calendar.start_of(today + Duration::days(1)),
-    );
-    let forecasts = ForecastRequest {
-        start: Some(start),
-        end: Some(end),
-        generated_start: Some(start - Duration::days(1)),
-        generated_end: Some(now),
-        station_ids: station_id.to_string(),
-        temperature_unit: TemperatureUnit::Fahrenheit,
-    };
-    let observations = ObservationRequest {
-        start: Some(start),
-        end: Some(now.min(end - Duration::nanoseconds(1))),
-        station_ids: station_id.to_string(),
-        temperature_unit: TemperatureUnit::Fahrenheit,
-    };
+    let (forecasts, observations) = past_week_requests(station_id, today, now, calendar);
     let stations = vec![station_id.to_string()];
     let (forecasts, observed) = schedule
         .try_join(
@@ -287,22 +432,7 @@ async fn past_week<S: WebState>(
                 .calendar_daily_observations(&observations, stations, calendar),
         )
         .await?;
-    let (start, today) = (first.to_string(), today.to_string());
-    let mut days: Vec<_> = forecasts
-        .into_iter()
-        .filter(|forecast| {
-            day(&forecast.date).is_some_and(|date| date >= start.as_str() && date <= today.as_str())
-        })
-        .map(|forecast| {
-            let observed = observed
-                .iter()
-                .find(|observed| day(&observed.date) == day(&forecast.date));
-            let so_far = day(&forecast.date) == Some(today.as_str());
-            comparison(forecast, observed, so_far)
-        })
-        .collect();
-    days.sort_by(|a, b| b.date.cmp(&a.date));
-    Ok(days)
+    Ok(format_past_week(forecasts, &observed, today))
 }
 
 /// The `YYYY-MM-DD` a forecast or observation date starts with.
