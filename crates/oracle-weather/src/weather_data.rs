@@ -275,6 +275,11 @@ const BORROW_REACH: Duration = Duration::hours(12);
 /// Observation history, back from the newest file, the station list is read from.
 const STATION_LOOKBACK: Duration = Duration::days(30);
 
+/// DuckDB binds every footer in a union_by_name scan at once, outside its
+/// buffer pool. Four hourly observation files can already carry 64 MiB
+/// of evidence. Finish each statement before binding the next batch.
+const HISTORY_FILES_PER_SCAN: usize = 4;
+
 /// Forecast files published this recently get derived copies: the widest
 /// window a page or the coordinator reads (seven days of issues before a
 /// week of comparisons) with a day to spare.
@@ -369,6 +374,11 @@ fn spill_setting() -> String {
         .unwrap_or_default()
 }
 
+struct StationSnapshot {
+    paths: Vec<String>,
+    stations: Vec<Station>,
+}
+
 #[derive(Clone)]
 pub struct WeatherAccess {
     file_access: Arc<dyn FileData>,
@@ -379,6 +389,9 @@ pub struct WeatherAccess {
     /// written, so cached metadata never goes stale; the database is
     /// reopened daily so the cache drops files deleted since.
     database: Arc<Mutex<Option<(Instant, Connection)>>>,
+    /// Last successful inventory. Forecast publications also wake the
+    /// warmer but cannot change the station list.
+    station_snapshot: Arc<Mutex<Option<StationSnapshot>>>,
     /// Reports eligibility is judged from, read ahead of requests.
     timeline: Arc<Mutex<Option<Arc<eligibility::Timeline>>>>,
     derived: Option<DerivedForecasts>,
@@ -1506,14 +1519,15 @@ impl WeatherAccess {
             file_access,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES - 1)),
             database: Arc::default(),
+            station_snapshot: Arc::default(),
             timeline: Arc::default(),
             derived: None,
             folds: None,
         }
     }
 
-    /// Exercise the same pooled connection, Parquet load and streaming path as
-    /// station requests before serving traffic, even on an empty data volume.
+    /// Exercise the pooled connection, Parquet load and streaming path
+    /// before serving traffic, even on an empty data volume.
     pub async fn check_query_engine(&self) -> Result<(), Error> {
         self.query("SELECT 1".into(), |_| Ok(Vec::<()>::new()))
             .await?;
@@ -1672,6 +1686,43 @@ impl WeatherAccess {
             };
             let batches = Batches::stream(&connection, &sql)?.collect::<Result<Vec<_>, _>>()?;
             decode(&connection, &batches)
+        })
+        .await?
+    }
+
+    /// Bind only a few observation files at once. The isolated database
+    /// has no Parquet metadata cache, so each statement releases its footers.
+    /// Keep one query slot through staging and the final global aggregation.
+    async fn query_history<T: Send + 'static>(
+        &self,
+        paths: Vec<String>,
+        schema: &'static str,
+        projection: &'static str,
+        filters: String,
+        sql: String,
+        decode: impl Fn(&[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
+    ) -> Result<Vec<T>, Error> {
+        let slot = self.slot().await?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let connection = open_long_read_connection()?;
+            connection.execute_batch(&format!("CREATE TEMP TABLE parquet_data AS {schema}"))?;
+            for files in paths.chunks(HISTORY_FILES_PER_SCAN) {
+                connection.execute_batch(&format!(
+                    "INSERT INTO parquet_data BY NAME
+                     SELECT {projection} FROM (
+                         {schema}
+                         UNION ALL BY NAME
+                         SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
+                     ) {filters}",
+                    sql_string_list(files)
+                ))?;
+            }
+            let mut values = Vec::new();
+            for batch in Batches::stream(&connection, &sql)? {
+                values.extend(decode(std::slice::from_ref(&batch?))?);
+            }
+            Ok(values)
         })
         .await?
     }
@@ -2141,22 +2192,14 @@ impl WeatherData for WeatherAccess {
             format!("AND {}", time_filters.join(" AND "))
         };
 
-        // Use raw SQL with UNION ALL BY NAME to handle schema differences
-        // Same precipitation classification as observation_data()
+        // Keep original filenames and the two-hour lead-in across batches.
+        // A correction or the previous report may be in a different file.
         let precip_type = PRECIP_TYPE_SQL;
         let dedup = DEDUP_OBSERVATIONS_SQL;
         let normalized = NORMALIZE_OBSERVATIONS_SQL;
         let query_sql = format!(
             r#"
-            WITH parquet_data AS (
-                SELECT * FROM (
-                    {OBSERVATION_SOURCE_COLUMNS}
-                    UNION ALL BY NAME
-                    SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
-                )
-                {} {}
-            ),
-            deduped AS ({dedup}),
+            WITH deduped AS ({dedup}),
             normalized AS ({normalized}),
             -- Classify each observation's precipitation type
             classified AS (
@@ -2187,21 +2230,22 @@ impl WeatherData for WeatherAccess {
             FROM classified
             {result_time_filter}
             GROUP BY station_id, {date}
-            "#,
-            sql_string_list(&file_paths),
-            station_filter,
-            time_filter,
+            "#
         );
 
         let unit = req.temperature_unit;
-        let isolated = is_long_observation_span(req);
-        self.query_streaming(query_sql, isolated, move |_, batches| {
-            let mut values = Vec::new();
-            for batch in batches {
-                values.extend(decode_daily(std::slice::from_ref(&batch?), &unit)?);
-            }
-            Ok(values)
-        })
+        self.query_history(
+            file_paths,
+            OBSERVATION_SOURCE_COLUMNS,
+            "station_id, generated_at, temperature_value, wind_speed, wind_direction,
+             dewpoint_value, precip_in, temperature_unit_code, wx_string, filename,
+             dewpoint_unit_code, quality_status, quality_reason, validation_version,
+             raw_text, wind_speed_unit_code, wind_direction_unit_code, precip_unit_code,
+             metar_type, quality_metrics",
+            format!("{station_filter} {time_filter}"),
+            query_sql,
+            move |batches| decode_daily(batches, &unit),
+        )
         .await
     }
 
@@ -2232,37 +2276,51 @@ impl WeatherData for WeatherAccess {
             parquet_files.retain(|(generated_at, _)| *generated_at >= newest - STATION_LOOKBACK);
         }
         let parquet_files: Vec<String> = parquet_files.into_iter().map(|(_, name)| name).collect();
-        let file_paths = self.file_access.build_file_paths(parquet_files);
-        if file_paths.is_empty() {
+        let mut paths = self.file_access.build_file_paths(parquet_files);
+        if paths.is_empty() {
             return Ok(vec![]);
         }
-        // Query station data with union_by_name to handle schema differences
-        // between old files (without new columns) and new files (with state, iata_id, elevation_m)
-        // We use a dummy row with NULL values to define columns that may not exist in old files,
-        // then UNION ALL BY NAME merges everything and COALESCE handles NULLs
-        let query_sql = format!(
-            r#"
-            SELECT DISTINCT
-                station_id::VARCHAR AS station_id,
-                COALESCE(station_name, '')::VARCHAR AS station_name,
-                COALESCE(state, '')::VARCHAR AS state,
-                COALESCE(iata_id, '')::VARCHAR AS iata_id,
-                elevation_m::DOUBLE AS elevation_m,
-                latitude::DOUBLE AS latitude,
-                longitude::DOUBLE AS longitude
-            FROM (
-                SELECT NULL::VARCHAR AS station_id, NULL::VARCHAR AS station_name,
-                       NULL::VARCHAR AS state, NULL::VARCHAR AS iata_id,
-                       NULL::DOUBLE AS elevation_m, NULL::DOUBLE AS latitude, NULL::DOUBLE AS longitude
-                WHERE false
-                UNION ALL BY NAME
-                SELECT * FROM read_parquet([{}], union_by_name = true)
-            )
-            "#,
-            sql_string_list(&file_paths)
-        );
+        // Files are immutable. Compare the entire window, not just the
+        // newest publication, so late arrivals and removals count too.
+        paths.sort_unstable();
+        if let Some(snapshot) = self
+            .station_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            && snapshot.paths == paths
+        {
+            return Ok(snapshot.stations.clone());
+        }
 
-        self.query(query_sql, decode_stations).await
+        // Reduce repeated reports within each scan. Apply DISTINCT to the
+        // full tuple again across scans, including changed station metadata.
+        let stations = self
+            .query_history(
+                paths.clone(),
+                "SELECT NULL::VARCHAR AS station_id, NULL::VARCHAR AS station_name,
+                    NULL::VARCHAR AS state, NULL::VARCHAR AS iata_id,
+                    NULL::DOUBLE AS elevation_m, NULL::DOUBLE AS latitude, NULL::DOUBLE AS longitude
+             WHERE false",
+                "DISTINCT station_id::VARCHAR AS station_id,
+                      COALESCE(station_name, '')::VARCHAR AS station_name,
+                      COALESCE(state, '')::VARCHAR AS state,
+                      COALESCE(iata_id, '')::VARCHAR AS iata_id,
+                      elevation_m::DOUBLE AS elevation_m,
+                      latitude::DOUBLE AS latitude, longitude::DOUBLE AS longitude",
+                String::new(),
+                "SELECT DISTINCT * FROM parquet_data".into(),
+                decode_stations,
+            )
+            .await?;
+        *self
+            .station_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(StationSnapshot {
+            paths,
+            stations: stations.clone(),
+        });
+        Ok(stations)
     }
 
     async fn eligible_stations(
@@ -3184,6 +3242,110 @@ mod tests {
         )
         .unwrap();
         directory
+    }
+
+    #[tokio::test]
+    async fn history_scans_keep_distinct_metadata_and_newest_reports_across_batches() {
+        let directory = quality_data_dir(&[]);
+        let day = directory.path().join("2026-01-17");
+        let connection = open_connection().unwrap();
+        let evidence = "x".repeat(1024 * 1024);
+        // More copies of each layout than fit in a single scan. All
+        // publications repeat the same report, corrected in the newer ones.
+        for index in 0..2 * (HISTORY_FILES_PER_SCAN + 1) {
+            let path = day.join(format!("observations_2026-01-17T18:{index:02}:00Z.parquet"));
+            let fields = if index <= HISTORY_FILES_PER_SCAN {
+                "20.0::DOUBLE AS temperature_value"
+            } else {
+                "5.0::DOUBLE AS temperature_value, 0.25::DOUBLE AS precip_in,
+                 'RA' AS wx_string, 'IL' AS state, 'ORD' AS iata_id, 204.5 AS elevation_m"
+            };
+            connection
+                .execute_batch(&format!(
+                    "COPY (SELECT 'KORD' AS station_id, 'Chicago' AS station_name,
+                       42.0 AS latitude, -88.0 AS longitude,
+                       '2026-01-17T03:00:00Z' AS generated_at,
+                       'celsius' AS temperature_unit_code, {fields})
+                 TO '{}' (FORMAT PARQUET, KV_METADATA {{observation_coverage:'{evidence}'}})",
+                    path.display()
+                ))
+                .unwrap();
+        }
+        let weather = access(&directory);
+        let mut stations = weather.stations().await.unwrap();
+        stations.sort_by(|a, b| a.state.cmp(&b.state));
+        assert_eq!(stations.len(), 2);
+        assert!(
+            stations
+                .iter()
+                .all(|s| s.station_id == "KORD" && s.station_name == "Chicago")
+        );
+        assert_eq!(stations[0].state, "");
+        assert_eq!(stations[0].elevation_m, None);
+        assert_eq!(stations[1].state, "IL");
+        assert_eq!(stations[1].iata_id, "ORD");
+        assert_eq!(stations[1].elevation_m, Some(204.5));
+
+        let request = ObservationRequest {
+            temperature_unit: TemperatureUnit::Celsius,
+            ..day_request()
+        };
+        let daily = weather
+            .calendar_daily_observations(
+                &request,
+                request.station_ids(),
+                Calendar::from_zone_name("America/Chicago").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].date, "2026-01-16 00:00:00");
+        assert_eq!(daily[0].temp_low, 5.0);
+        assert_eq!(daily[0].temp_high, 5.0);
+        assert_eq!(daily[0].rain_amt, Some(0.25));
+        assert!(
+            weather.database.lock().unwrap().is_none(),
+            "no history footers in the shared pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_station_snapshot_skips_forecasts_but_rechecks_late_and_failed_files() {
+        let directory = quality_data_dir(&[(
+            "observations_2026-01-17T19:00:00Z.parquet",
+            "SELECT 'KORD' AS station_id, 42.0 AS latitude, -88.0 AS longitude",
+        )]);
+        let day = directory.path().join("2026-01-17");
+        let weather = access(&directory);
+        assert_eq!(weather.stations().await.unwrap().len(), 1);
+        std::fs::write(day.join("forecasts_2026-01-17T20:00:00Z.parquet"), []).unwrap();
+        // A cached answer needs no DuckDB slot even after a forecast upload.
+        let mut cached = weather.clone();
+        cached.slots = Arc::new(Semaphore::new(0));
+        cached.slots.close();
+        assert_eq!(cached.stations().await.unwrap().len(), 1);
+
+        let late = day.join("observations_2026-01-17T18:00:00Z.parquet");
+        std::fs::write(&late, b"truncated").unwrap();
+        assert!(weather.stations().await.is_err());
+        assert!(
+            weather.stations().await.is_err(),
+            "never cache a failed scan"
+        );
+        std::fs::remove_file(&late).unwrap();
+        open_connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY (SELECT 'KSAW' AS station_id, 46.0 AS latitude, -87.0 AS longitude)
+             TO '{}' (FORMAT PARQUET)",
+                late.display()
+            ))
+            .unwrap();
+        let stations = weather.stations().await.unwrap();
+        assert_eq!(stations.len(), 2);
+        assert!(stations.iter().any(|s| s.station_id == "KSAW"));
+        std::fs::remove_file(late).unwrap();
+        assert_eq!(weather.stations().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
