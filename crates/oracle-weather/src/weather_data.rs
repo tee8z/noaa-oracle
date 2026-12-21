@@ -1485,6 +1485,14 @@ impl WeatherAccess {
         }
     }
 
+    /// Exercise the same pooled connection, Parquet load and streaming path as
+    /// station requests before serving traffic, even on an empty data volume.
+    pub async fn check_query_engine(&self) -> Result<(), Error> {
+        self.query("SELECT 1".into(), |_| Ok(Vec::<()>::new()))
+            .await?;
+        Ok(())
+    }
+
     /// The ETL owns one query slot and an isolated in-memory DuckDB instance
     /// that public traffic cannot consume or stall.
     pub fn settlement_access(&self) -> Self {
@@ -1728,13 +1736,24 @@ fn open_configured_connection(
     parquet_metadata_cache: bool,
 ) -> Result<Connection, duckdb::Error> {
     let connection = Connection::open_in_memory()?;
+    // The dynamically linked DuckDB can predate the separate async worker
+    // pool. Only omit its limit when the setting is absent. Configuration
+    // errors on runtimes that expose it must still prevent startup.
+    let has_async_threads: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM duckdb_settings() WHERE name = 'async_threads')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_async_threads {
+        connection.execute_batch(&format!("SET async_threads = {threads};"))?;
+    }
     let metadata_cache = if parquet_metadata_cache {
         " SET GLOBAL parquet_metadata_cache = true;"
     } else {
         ""
     };
     connection.execute_batch(&format!(
-        "SET memory_limit = '{memory_limit}'; SET threads = {threads}; SET async_threads = {threads};
+        "SET memory_limit = '{memory_limit}'; SET threads = {threads};
          {FILE_CACHE_OFF}
          {ALLOCATOR_TUNING}
          {STREAMING_BUFFER_LIMIT}
@@ -2947,6 +2966,14 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn startup_checks_the_shared_weather_connection_without_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let weather = access(&directory);
+        weather.check_query_engine().await.unwrap();
+        assert!(weather.database.lock().unwrap().is_some());
+    }
+
     #[test]
     fn connections_apply_duckdb_memory_and_allocator_limits() {
         let shared_pool = Mutex::new(None);
@@ -2993,14 +3020,21 @@ mod tests {
                 "{name}"
             );
             assert_eq!(setting("threads"), expected_threads.to_string(), "{name}");
-            assert_eq!(
-                setting("async_threads"),
-                expected_threads.to_string(),
-                "{name}"
-            );
+            if !connection.version().unwrap().starts_with("v1.") {
+                assert_eq!(
+                    setting("async_threads"),
+                    expected_threads.to_string(),
+                    "{name}"
+                );
+            }
             assert_eq!(setting("enable_external_file_cache"), "false", "{name}");
             assert_eq!(setting("allocator_background_threads"), "true", "{name}");
-            assert_eq!(setting("allocator_flush_threshold"), "32MiB", "{name}");
+            // DuckDB 1.5 reports the normalized size, 2.0 echoes the input.
+            let threshold = setting("allocator_flush_threshold");
+            assert!(
+                matches!(threshold.as_str(), "32MiB" | "32.0 MiB"),
+                "{name}: unexpected allocator flush threshold {threshold}"
+            );
             assert_eq!(
                 setting("allocator_bulk_deallocation_flush_threshold"),
                 "64.0 MiB",

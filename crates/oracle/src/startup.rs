@@ -1172,6 +1172,10 @@ async fn build_app_state(
         local_file_access,
         &configuration.weather_dir.join("derived"),
     );
+    weather
+        .check_query_engine()
+        .await
+        .context("check DuckDB weather queries before serving traffic")?;
     let settlement_weather = Arc::new(weather.settlement_access());
     let weather_db: Arc<dyn WeatherData> = Arc::new(weather);
     let sources = Sources::new(
