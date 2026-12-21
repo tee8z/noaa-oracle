@@ -849,6 +849,37 @@ fn classify_mrms_blocks(
     (rain_total.is_finite() && mix_total.is_finite()).then_some((rain_total, mix_total, phase))
 }
 
+/// Read both kinds of precipitation evidence in one pass. DuckDB materializes
+/// metadata results, so limit the number of hourly archives held at once.
+fn provisional_evidence(
+    connection: &Connection,
+    files: &[String],
+    coords: &BTreeMap<String, (f64, f64)>,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+) -> Result<(super::mrms::Evidence, super::acis::Evidence), Error> {
+    let mut replay = super::mrms::Replay::new(coords, Some((start, end)));
+    let mut climate = super::acis::Evidence::default();
+    for chunk in files.chunks(4) {
+        let sql = format!(
+            "SELECT decode(key), decode(value) FROM parquet_kv_metadata([{}])
+             WHERE decode(key) IN ('mrms_precipitation', 'climate_observations')",
+            super::sql_string_list(chunk)
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let json = row.get::<_, String>(1)?;
+            match row.get::<_, String>(0)?.as_str() {
+                "mrms_precipitation" => replay.add_receipt(&json)?,
+                "climate_observations" => climate.add_receipt(&json)?,
+                _ => return Err(Error::QualityUnavailable),
+            }
+        }
+    }
+    Ok((replay.evidence, climate))
+}
+
 /// Overlay provisional MRMS liquid/phase totals and ACIS snowfall onto live `observation_data()`
 /// batches when archived `mrms_precipitation` or `climate_observations` metadata are present.
 /// Legacy parquet files without MRMS/ACIS metadata are returned untouched.
@@ -868,19 +899,9 @@ pub(super) fn apply_provisional(
     if batches.is_empty() || files.is_empty() || start >= end {
         return Ok(batches.to_vec());
     }
-    let acis_evidence = super::acis::Evidence::read(connection, files)?;
-    // Cheap pre-check for MRMS metadata before loading per-row METAR coordinates.
-    let has_mrms = {
-        let probe = super::mrms::Evidence::read(connection, files, &BTreeMap::new())?;
-        !probe.is_empty()
-    };
-    if !has_mrms && acis_evidence.is_empty() {
-        return Ok(batches.to_vec());
-    }
-
     let mut by_station = BTreeMap::<String, Vec<(OffsetDateTime, bool, PhaseFlags)>>::new();
     let mut station_coords = BTreeMap::<String, (f64, f64)>::new();
-    if has_mrms {
+    {
         let mut statement = connection.prepare(rows_sql)?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -910,11 +931,12 @@ pub(super) fn apply_provisional(
         }
     }
 
-    let mrms_evidence = if has_mrms {
-        super::mrms::Evidence::read(connection, files, &station_coords)?
-    } else {
-        super::mrms::Evidence::default()
-    };
+    let (mrms_evidence, acis_evidence) =
+        provisional_evidence(connection, files, &station_coords, start, end)?;
+    let has_mrms = !mrms_evidence.is_empty();
+    if !has_mrms && acis_evidence.is_empty() {
+        return Ok(batches.to_vec());
+    }
 
     #[derive(Default)]
     struct Overlay {
