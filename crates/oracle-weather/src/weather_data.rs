@@ -1237,6 +1237,12 @@ fn empty_publication_window(params: &FileParams) -> bool {
     matches!((params.start, params.end), (Some(start), Some(end)) if start > end)
 }
 
+enum ObservationRead {
+    Provisional,
+    Quality,
+    Settlement(coverage::Requirement),
+}
+
 impl WeatherAccess {
     /// Quality counts and settlement's report verification consider
     /// problems that affect `metrics` (every metric when empty).
@@ -1244,9 +1250,19 @@ impl WeatherAccess {
         &self,
         req: &ObservationRequest,
         station_ids: Vec<String>,
-        coverage: Option<coverage::Requirement>,
+        read: ObservationRead,
         metrics: &[String],
     ) -> Result<Vec<RecordBatch>, Error> {
+        let provisional_window = match (&read, req.start, req.end) {
+            (ObservationRead::Provisional, Some(start), Some(end)) if start < end => {
+                Some((start, end))
+            }
+            _ => None,
+        };
+        let coverage = match read {
+            ObservationRead::Settlement(coverage) => Some(coverage),
+            _ => None,
+        };
         let station_filter = station_filter(&station_ids)?;
         let groups = format!(
             "[{}]",
@@ -1424,10 +1440,6 @@ impl WeatherAccess {
             utc_timestamp_sql(&end_time_expr),
         );
 
-        let provisional_window = match (req.start, req.end) {
-            (Some(start), Some(end)) if start < end => Some((start, end)),
-            _ => None,
-        };
         let precipitation_sql = (coverage.is_some() || provisional_window.is_some()).then(|| {
             // Reuse the exact immutable file selection and normalization. This
             // branch retains lookback anchors and the accumulation endpoint.
@@ -1979,7 +1991,7 @@ impl WeatherData for WeatherAccess {
         station_ids: Vec<String>,
     ) -> Result<Vec<Observation>, Error> {
         let batches = self
-            .observation_batches(req, station_ids, None, &[])
+            .observation_batches(req, station_ids, ObservationRead::Provisional, &[])
             .await?;
         decode_observations(&batches, &req.temperature_unit)
     }
@@ -2025,7 +2037,12 @@ impl WeatherData for WeatherAccess {
             temperature_unit: req.temperature_unit,
         };
         let batches = self
-            .observation_batches(&point_request, station_ids, Some(coverage), metrics)
+            .observation_batches(
+                &point_request,
+                station_ids,
+                ObservationRead::Settlement(coverage),
+                metrics,
+            )
             .await?;
         decode_quality(&batches)?.settleable()?;
         decode_settlement_observations(&batches, &req.temperature_unit)
@@ -2039,7 +2056,7 @@ impl WeatherData for WeatherAccess {
     ) -> Result<ObservationQuality, Error> {
         decode_quality(
             &self
-                .observation_batches(req, station_ids, None, metrics)
+                .observation_batches(req, station_ids, ObservationRead::Quality, metrics)
                 .await?,
         )
     }
@@ -3150,6 +3167,37 @@ mod tests {
         )
         .unwrap();
         directory
+    }
+
+    #[tokio::test]
+    async fn report_quality_does_not_require_provisional_precipitation() {
+        let directory = quality_data_dir(&[]);
+        let path = directory
+            .path()
+            .join("2026-01-17/observations_2026-01-17T21:00:00Z.parquet");
+        open_connection()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY (SELECT 'KORD' AS station_id, '2026-01-17T18:51:00Z' AS generated_at,
+                10.0::DOUBLE AS temperature_value, 5.0::DOUBLE AS dewpoint_value,
+                'celsius' AS temperature_unit_code, 'celsius' AS dewpoint_unit_code,
+                'validated' AS quality_status, 'metar-consistency-v1' AS validation_version,
+                'KORD 171851Z 10/05' AS raw_text)
+             TO '{}' (FORMAT PARQUET, KV_METADATA {{mrms_precipitation:'invalid'}})",
+                path.display()
+            ))
+            .unwrap();
+        let weather = access(&directory);
+        let req = day_request();
+        let quality = weather
+            .observation_quality(&req, req.station_ids(), &[])
+            .await
+            .unwrap();
+        assert_eq!(quality.rejected_reports, 0);
+        assert!(matches!(
+            weather.observation_data(&req, req.station_ids()).await,
+            Err(Error::QualityUnavailable)
+        ));
     }
 
     #[tokio::test]

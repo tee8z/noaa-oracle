@@ -57,10 +57,11 @@ use oracle_web::{
     ObservationPeriod, WeatherDisplay, WeatherKey, docs_router, serve_asset, ui_router,
 };
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -217,6 +218,8 @@ pub struct AppState {
     eligibility_generation: AtomicU64,
     /// Observation aggregates by station selection and window.
     observation_cache: ObservationCache,
+    /// Weak entries expire when the last reader leaves, including cancellation.
+    observation_builds: Mutex<HashMap<ObservationKey, Weak<tokio::sync::Mutex<()>>>>,
     /// Turns for heavy work, shared by both listeners and the background
     /// passes (see [`heavy`]).
     heavy: Arc<HeavyWork>,
@@ -347,6 +350,7 @@ impl AppState {
             )),
             eligible_build: tokio::sync::Mutex::new(()),
             eligibility_generation: AtomicU64::new(0),
+            observation_builds: Mutex::default(),
             observation_cache: Mutex::new(Cache::with_byte_limit(
                 MAX_CACHED_OBSERVATIONS,
                 WEATHER_CACHE_REFRESH,
@@ -485,6 +489,33 @@ impl AppState {
 
     pub(crate) fn weather_refresh_failed(&self, key: &WeatherKey) {
         lock(&self.weather_cache).refresh_failed(key);
+    }
+
+    /// Serialize builds of one fixed window without delaying other station
+    /// selections. The weather request deadline also bounds a reader's wait.
+    pub(crate) async fn observation_build(
+        &self,
+        key: &ObservationKey,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let build = {
+            let mut builds = lock(&self.observation_builds);
+            builds.retain(|_, handle| handle.strong_count() > 0);
+            let handle = builds.entry(key.clone()).or_default();
+            handle.upgrade().unwrap_or_else(|| {
+                let build = Arc::new(tokio::sync::Mutex::new(()));
+                *handle = Arc::downgrade(&build);
+                build
+            })
+        };
+        build.lock_owned().await
+    }
+
+    pub(crate) fn fresh_observations(
+        &self,
+        key: &ObservationKey,
+        generation: u64,
+    ) -> Option<Arc<Vec<Observation>>> {
+        lock(&self.observation_cache).peek_fresh(key, generation)
     }
 
     pub(crate) fn cached_observations(

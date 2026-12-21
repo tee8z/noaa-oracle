@@ -33,6 +33,12 @@ struct Entry<V> {
     bytes: usize,
 }
 
+impl<V> Entry<V> {
+    fn fresh_for(&self, generation: u64, max_age: Duration) -> bool {
+        self.generation == generation && self.built.elapsed() < max_age
+    }
+}
+
 /// Values by key, the least recently used dropped first once full.
 /// Eviction scans all entries, which is cheap at these sizes and only
 /// happens when a new key arrives.
@@ -60,6 +66,15 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         }
     }
 
+    /// Recheck after waiting for another builder. A cancelled waiter must
+    /// not mark a stale value as refreshing or extend its recency.
+    pub fn peek_fresh(&self, key: &K, generation: u64) -> Option<V> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.fresh_for(generation, self.max_age))
+            .map(|entry| entry.value.clone())
+    }
+
     /// The value for `key`, and whether it is fresh for data `generation`.
     pub fn get(&mut self, key: &K, generation: u64) -> Cached<V> {
         self.uses += 1;
@@ -68,7 +83,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
             return Cached::Missing;
         };
         entry.used = uses;
-        if entry.generation == generation && entry.built.elapsed() < self.max_age {
+        if entry.fresh_for(generation, self.max_age) {
             return Cached::Fresh(entry.value.clone());
         }
         let value = entry.value.clone();
@@ -186,6 +201,8 @@ mod tests {
         assert_eq!(cache.get(&"KORD", 0), Cached::Missing);
         cache.insert("KORD", 1, 0);
         assert_eq!(cache.get(&"KORD", 0), Cached::Fresh(1));
+        assert_eq!(cache.peek_fresh(&"KORD", 0), Some(1));
+        assert_eq!(cache.peek_fresh(&"KORD", 1), None);
         assert_eq!(
             cache.get(&"KORD", 1),
             Cached::Stale {

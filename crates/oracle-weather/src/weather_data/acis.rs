@@ -124,99 +124,98 @@ impl Evidence {
 
     fn decode(receipts: &[String]) -> Result<Self, Error> {
         let mut output = Self::default();
-        let now = OffsetDateTime::now_utc();
-
         for json in receipts {
-            let receipt: Collection =
-                serde_json::from_str(json).map_err(|_| Error::QualityUnavailable)?;
-            if receipt.version != "rcc-acis-v1" {
+            output.add_receipt(json)?;
+        }
+        Ok(output)
+    }
+
+    pub(super) fn add_receipt(&mut self, json: &str) -> Result<(), Error> {
+        let now = OffsetDateTime::now_utc();
+        let receipt: Collection =
+            serde_json::from_str(json).map_err(|_| Error::QualityUnavailable)?;
+        if receipt.version != "rcc-acis-v1" {
+            return Ok(());
+        }
+        let requested = parse_ts(&receipt.requested_at).ok_or(Error::QualityUnavailable)?;
+        let completed = parse_ts(&receipt.completed_at).ok_or(Error::QualityUnavailable)?;
+        if requested > completed || completed > now {
+            return Err(Error::QualityUnavailable);
+        }
+        self.precip_stations
+            .extend(receipt.precip_stations.iter().cloned());
+        self.snow_stations
+            .extend(receipt.snow_stations.iter().cloned());
+
+        // Replay each unique archived ACIS response once.
+        type StationDaily = BTreeMap<String, (Option<f64>, Option<f64>)>;
+        let mut replayed: BTreeMap<String, StationDaily> = BTreeMap::new();
+        for (hash, doc) in &receipt.sources {
+            let (Some(climate_date), Some(doc_received)) =
+                (parse_date(&doc.climate_date), parse_ts(&doc.received_at))
+            else {
+                continue;
+            };
+            if doc_received > completed {
                 continue;
             }
-            let requested = parse_ts(&receipt.requested_at).ok_or(Error::QualityUnavailable)?;
-            let completed = parse_ts(&receipt.completed_at).ok_or(Error::QualityUnavailable)?;
-            if requested > completed || completed > now {
-                return Err(Error::QualityUnavailable);
-            }
-            output
-                .precip_stations
-                .extend(receipt.precip_stations.iter().cloned());
-            output
-                .snow_stations
-                .extend(receipt.snow_stations.iter().cloned());
-
-            // Replay each unique archived ACIS response once.
-            type StationDaily = BTreeMap<String, (Option<f64>, Option<f64>)>;
-            let mut replayed: BTreeMap<String, StationDaily> = BTreeMap::new();
-            for (hash, doc) in &receipt.sources {
-                let (Some(climate_date), Some(doc_received)) =
-                    (parse_date(&doc.climate_date), parse_ts(&doc.received_at))
-                else {
-                    continue;
-                };
-                if doc_received > completed {
-                    continue;
-                }
-                let Some(raw) = decode_gzip_body(doc, hash) else {
-                    continue;
-                };
-                let wanted: BTreeSet<String> = doc.requested_stations.iter().cloned().collect();
-                let Ok(parsed) = parse_multi_stn(&raw, climate_date, &wanted) else {
-                    continue;
-                };
-                let map = parsed
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.station_id,
-                            (r.precip.settlement_inches(), r.snow.settlement_inches()),
-                        )
-                    })
-                    .collect();
-                replayed.insert(hash.clone(), map);
-            }
-
-            for row in &receipt.rows {
-                let climate_date =
-                    parse_date(&row.climate_date).ok_or(Error::QualityUnavailable)?;
-                let received = parse_ts(&row.received_at).ok_or(Error::QualityUnavailable)?;
-                let timing_ok =
-                    row.source_url == ACIS_URL && requested <= received && received <= completed;
-
-                let verified = timing_ok
-                    .then(|| {
-                        replayed
-                            .get(&row.source_sha256)
-                            .and_then(|map| map.get(&row.station_id))
-                            .copied()
-                    })
-                    .flatten();
-
-                let snow_in = match verified {
-                    Some((rp, rs)) => {
-                        let _precip_ok = row.precip_status == "validated" && rp == row.precip_in;
-                        if row.snow_status == "validated" && rs == row.snow_in {
-                            rs
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-
-                output
-                    .rows
-                    .entry(row.station_id.clone())
-                    .or_default()
-                    .push(DailyMeasurement {
-                        climate_date,
-                        received,
-                        requested,
-                        snow_in,
-                    });
-            }
+            let Some(raw) = decode_gzip_body(doc, hash) else {
+                continue;
+            };
+            let wanted: BTreeSet<String> = doc.requested_stations.iter().cloned().collect();
+            let Ok(parsed) = parse_multi_stn(&raw, climate_date, &wanted) else {
+                continue;
+            };
+            let map = parsed
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.station_id,
+                        (r.precip.settlement_inches(), r.snow.settlement_inches()),
+                    )
+                })
+                .collect();
+            replayed.insert(hash.clone(), map);
         }
 
-        Ok(output)
+        for row in &receipt.rows {
+            let climate_date = parse_date(&row.climate_date).ok_or(Error::QualityUnavailable)?;
+            let received = parse_ts(&row.received_at).ok_or(Error::QualityUnavailable)?;
+            let timing_ok =
+                row.source_url == ACIS_URL && requested <= received && received <= completed;
+
+            let verified = timing_ok
+                .then(|| {
+                    replayed
+                        .get(&row.source_sha256)
+                        .and_then(|map| map.get(&row.station_id))
+                        .copied()
+                })
+                .flatten();
+
+            let snow_in = match verified {
+                Some((rp, rs)) => {
+                    let _precip_ok = row.precip_status == "validated" && rp == row.precip_in;
+                    if row.snow_status == "validated" && rs == row.snow_in {
+                        rs
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+
+            self.rows
+                .entry(row.station_id.clone())
+                .or_default()
+                .push(DailyMeasurement {
+                    climate_date,
+                    received,
+                    requested,
+                    snow_in,
+                });
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {

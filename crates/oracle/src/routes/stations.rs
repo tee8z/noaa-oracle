@@ -136,10 +136,7 @@ pub async fn observations(
                         let task_state = state.clone();
                         state.spawn(async move {
                             let _turn = turn;
-                            // Warming may have rebuilt it since the reader looked.
-                            if !matches!(task_state.cached_observations(&key), Cached::Fresh(_)) {
-                                let _ = build_observations(&task_state, key).await;
-                            }
+                            let _ = build_observations(&task_state, key).await;
                         });
                     }
                     None => state.observations_refresh_failed(&key),
@@ -199,7 +196,12 @@ async fn build_observations(
     state: &Arc<AppState>,
     key: ObservationKey,
 ) -> Result<Arc<Vec<Observation>>, crate::weather_data::Error> {
+    let _build = state.observation_build(&key).await;
+    // A concurrent miss, refresh or warmer may have finished while we waited.
     let generation = state.data_generation();
+    if let Some(value) = state.fresh_observations(&key, generation) {
+        return Ok(value);
+    }
     match state
         .weather_db
         .observation_data(&key.request(), key.stations.clone())

@@ -459,6 +459,7 @@ async fn a_failed_first_preparation_warms_the_cache_but_is_not_ready() {
 struct CountedEligibility {
     judged: AtomicUsize,
     observed: AtomicUsize,
+    release_first_observation: Option<Notify>,
 }
 
 #[async_trait::async_trait]
@@ -475,7 +476,11 @@ impl WeatherData for CountedEligibility {
         _: &crate::routes::ObservationRequest,
         _: Vec<String>,
     ) -> Result<Vec<weather_data::Observation>, weather_data::Error> {
-        self.observed.fetch_add(1, Ordering::SeqCst);
+        if self.observed.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(release) = &self.release_first_observation
+        {
+            release.notified().await;
+        }
         Ok(vec![])
     }
     async fn daily_observations(
@@ -1098,6 +1103,50 @@ async fn shutdown_ends_waits_for_heavy_turns_without_leaving_a_refresh_marked() 
     }
 
     drop(held);
+    runtime.requested.cancel();
+    bounded(runtime.run_until_stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_fixed_observation_windows_share_one_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, database) = runtime(directory.path()).await;
+    let weather = Arc::new(CountedEligibility {
+        release_first_observation: Some(Notify::new()),
+        ..Default::default()
+    });
+    let state = app_state(directory.path(), &runtime, database, weather.clone()).await;
+    let router = app(state);
+    let path = |ids: &str| {
+        format!(
+            "/stations/observations?station_ids={ids}\
+         &start=2030-01-01T00:00:00Z&end=2030-01-02T00:00:00Z"
+        )
+    };
+    let fixed = path("KDEN,KORD");
+    let reordered = path("KORD,KDEN");
+    let mut first = std::pin::pin!(get_json(&router, &fixed));
+    let mut second = std::pin::pin!(get_json(&router, &reordered));
+    // Hold the first read open until the other request has been polled.
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(weather.observed.load(Ordering::SeqCst), 1);
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(weather.observed.load(Ordering::SeqCst), 1);
+
+    // Different station selections still proceed independently.
+    assert_eq!(
+        bounded(get_json(&router, &path("KSEA"))).await.0,
+        StatusCode::OK
+    );
+    weather
+        .release_first_observation
+        .as_ref()
+        .unwrap()
+        .notify_one();
+    assert_eq!(bounded(first).await.0, StatusCode::OK);
+    assert_eq!(bounded(second).await.0, StatusCode::OK);
+    assert_eq!(weather.observed.load(Ordering::SeqCst), 2);
+
     runtime.requested.cancel();
     bounded(runtime.run_until_stop()).await.unwrap();
 }
