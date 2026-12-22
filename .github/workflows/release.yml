@@ -138,6 +138,10 @@ jobs:
             system: aarch64-linux
             image_arch: arm64
     steps:
+      - name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/noaa-oracle'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false

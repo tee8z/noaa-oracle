@@ -154,6 +154,11 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - &cargo-user-agent
+        name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/noaa-oracle'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust toolchain
@@ -171,6 +176,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust toolchain
@@ -207,6 +213,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.e2e == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Free build space in the background
@@ -246,6 +253,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Nix
@@ -266,6 +274,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     steps:
+      - *cargo-user-agent
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Nix
