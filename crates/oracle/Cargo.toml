@@ -42,7 +42,7 @@ tower-http = { version = "0.7", default-features = false, features = ["cors", "c
 # Event database. Keep in step with rust-toolchain.toml and the flake
 # (`sqlite` in the dev shell) when bumping.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
-sole-writer = "0.2.4"
+sole-writer = "0.4.0"
 
 # DLC / Crypto
 dlctix = "0.2.2"
