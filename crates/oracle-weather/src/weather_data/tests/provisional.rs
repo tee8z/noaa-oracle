@@ -68,8 +68,7 @@ fn daily_snow() -> Value {
     })
 }
 
-#[tokio::test]
-async fn climate_days_include_closing_intervals_but_exclude_the_closing_point() {
+fn climate_day() -> tempfile::TempDir {
     let directory = quality_data_dir(&[]);
     let path = directory
         .path()
@@ -85,6 +84,12 @@ async fn climate_days_include_closing_intervals_but_exclude_the_closing_point() 
          TO '{}' (FORMAT PARQUET, KV_METADATA {{mrms_precipitation:'{}', climate_observations:'{}'}})",
         path.display(), final_hour(), daily_snow()
     )).unwrap();
+    directory
+}
+
+#[tokio::test]
+async fn climate_days_include_closing_intervals_but_exclude_the_closing_point() {
+    let directory = climate_day();
     let weather = access(&directory);
     let cutoff = END - Duration::nanoseconds(1);
     for (days, end, snow, high) in [
@@ -129,5 +134,60 @@ fn interval_end_only_restores_complete_utc_climate_days() {
     assert_eq!(
         provisional_interval_end(datetime!(2026-01-16 01:00 -05:00), END - tick),
         END
+    );
+}
+
+#[tokio::test]
+async fn staged_points_and_precipitation_match_a_direct_read_across_corrections() {
+    let directory = climate_day();
+    let request = ObservationRequest {
+        start: Some(END - Duration::DAY),
+        end: Some(END - Duration::NANOSECOND),
+        station_ids: "KORD".into(),
+        ..day_request()
+    };
+    let direct = access(&directory)
+        .observation_data(&request, request.station_ids())
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].precip_amt, Some(1.0));
+    assert_eq!(direct[0].snow_amt, Some(2.5));
+    let day = directory.path().join("2026-01-17");
+    // Older publications omit the coordinates and precipitation metadata.
+    // Only the later corrected KORD reading should determine the high.
+    let connection = open_connection().unwrap();
+    for i in 0..HISTORY_FILES_PER_SCAN + 1 {
+        let path = day.join(format!("observations_2026-01-17T09:{i:02}:00Z.parquet"));
+        connection
+            .execute_batch(&format!(
+                "COPY (SELECT station_id, '2026-01-17T05:51:00Z' AS generated_at,
+                   35.0::DOUBLE AS temperature_value, 'celsius' AS temperature_unit_code
+             FROM (VALUES ('KORD'), ('KSAW')) AS reports(station_id))
+             TO '{}' (FORMAT PARQUET)",
+                path.display()
+            ))
+            .unwrap();
+    }
+    let weather = access(&directory);
+    let staged = weather
+        .observation_data(&request, request.station_ids())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(staged).unwrap(),
+        serde_json::to_value(direct).unwrap()
+    );
+    assert!(
+        weather.database.lock().unwrap().is_none(),
+        "wide provisional reads must not populate the shared metadata cache"
+    );
+    let broken = day.join("observations_2026-01-17T13:00:00Z.parquet");
+    std::fs::write(broken, b"truncated").unwrap();
+    assert!(
+        weather
+            .observation_data(&request, request.station_ids())
+            .await
+            .is_err()
     );
 }
