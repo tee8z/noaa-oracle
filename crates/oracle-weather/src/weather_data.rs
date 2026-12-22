@@ -1243,6 +1243,21 @@ enum ObservationRead {
     Settlement(coverage::Requirement),
 }
 
+/// The coordinator represents a half-open climate day with an inclusive
+/// point cutoff one nanosecond before 06:00 UTC. Only interval evidence
+/// needs the closing boundary. Keep arbitrary public query bounds intact.
+fn provisional_interval_end(start: OffsetDateTime, point_end: OffsetDateTime) -> OffsetDateTime {
+    let boundary = time::macros::time!(06:00);
+    if start.to_offset(UtcOffset::UTC).time() == boundary
+        && let Some(end) = point_end.checked_add(Duration::nanoseconds(1))
+        && end.to_offset(UtcOffset::UTC).time() == boundary
+    {
+        end
+    } else {
+        point_end
+    }
+}
+
 impl WeatherAccess {
     /// Quality counts and settlement's report verification consider
     /// problems that affect `metrics` (every metric when empty).
@@ -1255,7 +1270,7 @@ impl WeatherAccess {
     ) -> Result<Vec<RecordBatch>, Error> {
         let provisional_window = match (&read, req.start, req.end) {
             (ObservationRead::Provisional, Some(start), Some(end)) if start < end => {
-                Some((start, end))
+                Some((start, provisional_interval_end(start, end)))
             }
             _ => None,
         };
@@ -2951,6 +2966,8 @@ pub struct Station {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod provisional;
 
     /// Queries that outgrow their memory limit spill under the derived
     /// directory, not `.tmp` in a working directory that may be read-only.
