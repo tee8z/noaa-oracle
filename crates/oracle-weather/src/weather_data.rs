@@ -369,17 +369,16 @@ fn remove_stale_spills(spills: &Path, own: &Path) {
     }
 }
 
-/// The `SET temp_directory` statement for [`SPILL_DIRECTORY`], if set.
-fn spill_setting() -> String {
-    SPILL_DIRECTORY
-        .get()
-        .map(|directory| {
-            format!(
-                " SET temp_directory = '{}';",
-                directory.to_string_lossy().replace('\'', "''")
-            )
-        })
-        .unwrap_or_default()
+/// Independent DuckDB databases use the same spill filenames and clean up
+/// their own temporary directory. Give each database a fresh child path.
+/// Clones share the root database's setting. Let DuckDB create the child on
+/// first spill so that it also removes it on close.
+fn spill_setting(directory: &Path) -> String {
+    let child = directory.join(uuid::Uuid::now_v7().to_string());
+    format!(
+        " SET temp_directory = '{}';",
+        child.to_string_lossy().replace('\'', "''")
+    )
 }
 
 struct StationSnapshot {
@@ -1868,7 +1867,10 @@ fn open_configured_connection(
          {ALLOCATOR_TUNING}
          {STREAMING_BUFFER_LIMIT}
          INSTALL parquet; LOAD parquet;{metadata_cache}{}",
-        spill_setting()
+        SPILL_DIRECTORY
+            .get()
+            .map(|root| spill_setting(root))
+            .unwrap_or_default()
     ))?;
     Ok(connection)
 }
@@ -3072,18 +3074,68 @@ mod tests {
         let spill = SPILL_DIRECTORY.get().expect("spill directory set");
         assert!(spill.ends_with(std::process::id().to_string()));
         assert_eq!(spill.parent().unwrap().file_name().unwrap(), "duckdb-spill");
+        let shared = open_database().unwrap();
+        let cloned = shared.try_clone().unwrap();
+        assert_eq!(spill_path(&shared), spill_path(&cloned));
+        let mut seen = std::collections::HashSet::new();
         for connection in [
-            open_connection().unwrap(),
+            shared,
             open_database().unwrap(),
+            open_connection().unwrap(),
+            open_long_read_connection().unwrap(),
             open_long_read_connection().unwrap(),
         ] {
-            let setting: String = connection
-                .query_row("SELECT current_setting('temp_directory')", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(std::path::Path::new(&setting), spill.as_path());
+            let path = spill_path(&connection);
+            assert_eq!(path.parent(), Some(spill.as_path()));
+            assert!(
+                seen.insert(path),
+                "independent databases must not share spill files"
+            );
         }
+    }
+
+    fn spill_path(connection: &Connection) -> PathBuf {
+        let setting: String = connection
+            .query_row("SELECT current_setting('temp_directory')", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        PathBuf::from(setting)
+    }
+
+    #[test]
+    fn closing_one_spilling_database_preserves_the_other_database() {
+        // A private fixture keeps real I/O independent of the process-wide
+        // directory selected by other tests.
+        let root = tempfile::tempdir().unwrap();
+        let spill = || {
+            let connection = Connection::open_in_memory().unwrap();
+            connection
+                .execute_batch(&format!(
+                    "{} SET threads = 1; SET memory_limit = '12MiB';
+                 CREATE TEMP TABLE reports AS SELECT hash(i) AS value FROM range(4000000) t(i);",
+                    spill_setting(root.path())
+                ))
+                .unwrap();
+            let path = spill_path(&connection);
+            assert!(std::fs::read_dir(&path).unwrap().next().is_some());
+            (connection, path)
+        };
+        let (first, first_dir) = spill();
+        let (second, second_dir) = spill();
+        assert_ne!(first_dir, second_dir);
+        drop(first);
+        assert!(!first_dir.exists());
+        let mismatches: i64 = second
+            .query_row(
+                "SELECT count(*) FROM reports WHERE value <> hash(rowid)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mismatches, 0);
+        drop(second);
+        assert!(!second_dir.exists());
     }
 
     #[tokio::test]
