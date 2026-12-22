@@ -264,6 +264,14 @@ const OBSERVATION_SOURCE_COLUMNS: &str = "
            NULL::DOUBLE AS latitude, NULL::DOUBLE AS longitude
     WHERE false";
 
+/// Preserve publication filenames for global correction ordering across batches.
+const OBSERVATION_HISTORY_COLUMNS: &str =
+    "station_id, generated_at, temperature_value, wind_speed, wind_direction,
+             dewpoint_value, precip_in, temperature_unit_code, wx_string, filename,
+             dewpoint_unit_code, quality_status, quality_reason, validation_version,
+             raw_text, wind_speed_unit_code, wind_direction_unit_code, precip_unit_code,
+             metar_type, quality_metrics";
+
 /// A report or forecast issue can reach a snapshot after its validity window.
 const PUBLICATION_GRACE: Duration = Duration::hours(24);
 const FORECAST_LOOKBACK: Duration = Duration::days(7);
@@ -1393,23 +1401,38 @@ impl WeatherAccess {
         let precip_type = PRECIP_TYPE_SQL;
         let dedup = DEDUP_OBSERVATIONS_SQL;
         let normalized = NORMALIZE_OBSERVATIONS_SQL;
-        let query_sql = format!(
-            r#"
-            WITH parquet_data AS (
-                SELECT * FROM (
-                    {OBSERVATION_SOURCE_COLUMNS}
-                    UNION ALL BY NAME
-                    SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
-                )
-                {} {}
-            ),
+        // The weather view reads both a day and a rolling window. Wide
+        // provisional reads need the same reports twice (points and phase).
+        // Stage filtered reports once without pinning their evidence in the
+        // shared metadata cache. Keep the direct settlement and QC paths.
+        let stage = provisional_window.is_some() && file_paths.len() > HISTORY_FILES_PER_SCAN;
+        let filters = format!("{station_filter} {time_filter}");
+        let source = if stage {
+            String::new()
+        } else {
+            format!(
+                "parquet_data AS (
+                    SELECT * FROM (
+                        {OBSERVATION_SOURCE_COLUMNS}
+                        UNION ALL BY NAME
+                        SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
+                    ) {filters}
+                ),",
+                sql_string_list(&file_paths)
+            )
+        };
+        let prefix = format!(
+            r#"WITH {source}
             deduped AS ({dedup}),
             normalized AS ({normalized}),
             -- Classify each observation's precipitation type
             classified AS (
                 SELECT *, {precip_type} AS precip_type
                 FROM normalized
-            )
+            )"#
+        );
+        let query_sql = format!(
+            r#"{prefix}
             SELECT
                 station_id::VARCHAR AS station_id,
                 COUNT(*) FILTER (WHERE qc_rejected AND list_has_any(qc_groups, {groups}))::BIGINT AS rejected_reports,
@@ -1461,9 +1484,6 @@ impl WeatherAccess {
             {result_time_filter}
             GROUP BY station_id
             "#,
-            sql_string_list(&file_paths),
-            station_filter,
-            time_filter,
             utc_timestamp_sql(&start_time_expr),
             utc_timestamp_sql(&end_time_expr),
         );
@@ -1471,10 +1491,6 @@ impl WeatherAccess {
         let precipitation_sql = (coverage.is_some() || provisional_window.is_some()).then(|| {
             // Reuse the exact immutable file selection and normalization. This
             // branch retains lookback anchors and the accumulation endpoint.
-            let prefix = query_sql
-                .split("            SELECT\n                station_id::VARCHAR AS station_id,")
-                .next()
-                .unwrap();
             format!(
                 "{prefix} SELECT station_id, generated_at, metar_type, raw_text, source_precip_in, \
                 NOT ((qc_rejected OR qc_unverified) AND list_has_any(qc_groups, {groups})) AS verified, \
@@ -1485,17 +1501,28 @@ impl WeatherAccess {
                 FROM classified ORDER BY station_id, generated_at::TIMESTAMPTZ"
             )
         });
-        let isolated = is_long_observation_span(req);
-        self.query_with_connection_mode(query_sql, isolated, move |connection, batches| {
+        let isolated = stage || is_long_observation_span(req);
+        self.with_query_connection(isolated, move |connection| {
+            if stage {
+                stage_history(
+                    connection,
+                    &file_paths,
+                    OBSERVATION_SOURCE_COLUMNS,
+                    &format!("{OBSERVATION_HISTORY_COLUMNS}, latitude, longitude"),
+                    &filters,
+                )?;
+            }
+            let batches =
+                Batches::stream(connection, &query_sql)?.collect::<Result<Vec<_>, _>>()?;
             if let Some(coverage) = coverage {
-                decode_quality(batches)?.settleable()?;
+                decode_quality(&batches)?.settleable()?;
                 coverage.verify(connection, &file_paths)?;
                 return precipitation::apply(
                     connection,
                     &file_paths,
                     precipitation_sql.as_deref().unwrap(),
                     &coverage,
-                    batches,
+                    &batches,
                 );
             }
             if let Some((start, end)) = provisional_window {
@@ -1505,10 +1532,10 @@ impl WeatherAccess {
                     precipitation_sql.as_deref().unwrap(),
                     start,
                     end,
-                    batches,
+                    &batches,
                 );
             }
-            Ok(batches.to_vec())
+            Ok(batches)
         })
         .await
     }
@@ -1666,14 +1693,19 @@ impl WeatherAccess {
         sql: String,
         decode: impl FnOnce(&Connection, &[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
     ) -> Result<Vec<T>, Error> {
-        self.query_with_connection_mode(sql, false, decode).await
+        self.query_streaming(sql, false, move |connection, batches| {
+            let batches = batches.collect::<Result<Vec<_>, _>>()?;
+            decode(connection, &batches)
+        })
+        .await
     }
 
-    async fn query_with_connection_mode<T: Send + 'static>(
+    /// Keep one permit through all statements, including staging and any
+    /// follow-up evidence reads, even if the caller cancels the request.
+    async fn with_query_connection<T: Send + 'static>(
         &self,
-        sql: String,
         isolated: bool,
-        decode: impl FnOnce(&Connection, &[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
+        run: impl FnOnce(&Connection) -> Result<Vec<T>, Error> + Send + 'static,
     ) -> Result<Vec<T>, Error> {
         let slot = self.slot().await?;
         let database = self.database.clone();
@@ -1684,8 +1716,7 @@ impl WeatherAccess {
             } else {
                 clone_query_connection(&database)?
             };
-            let batches = Batches::stream(&connection, &sql)?.collect::<Result<Vec<_>, _>>()?;
-            decode(&connection, &batches)
+            run(&connection)
         })
         .await?
     }
@@ -1702,29 +1733,15 @@ impl WeatherAccess {
         sql: String,
         decode: impl Fn(&[RecordBatch]) -> Result<Vec<T>, Error> + Send + 'static,
     ) -> Result<Vec<T>, Error> {
-        let slot = self.slot().await?;
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let connection = open_long_read_connection()?;
-            connection.execute_batch(&format!("CREATE TEMP TABLE parquet_data AS {schema}"))?;
-            for files in paths.chunks(HISTORY_FILES_PER_SCAN) {
-                connection.execute_batch(&format!(
-                    "INSERT INTO parquet_data BY NAME
-                     SELECT {projection} FROM (
-                         {schema}
-                         UNION ALL BY NAME
-                         SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
-                     ) {filters}",
-                    sql_string_list(files)
-                ))?;
-            }
+        self.with_query_connection(true, move |connection| {
+            stage_history(connection, &paths, schema, projection, &filters)?;
             let mut values = Vec::new();
-            for batch in Batches::stream(&connection, &sql)? {
+            for batch in Batches::stream(connection, &sql)? {
                 values.extend(decode(std::slice::from_ref(&batch?))?);
             }
             Ok(values)
         })
-        .await?
+        .await
     }
 
     /// Runs `sql` as [`Self::query`] does and hands `decode` the batches as
@@ -1738,20 +1755,35 @@ impl WeatherAccess {
         isolated: bool,
         decode: impl FnOnce(&Connection, Batches<'_>) -> Result<Vec<T>, Error> + Send + 'static,
     ) -> Result<Vec<T>, Error> {
-        let slot = self.slot().await?;
-        let database = self.database.clone();
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let connection = if isolated {
-                open_long_read_connection()?
-            } else {
-                clone_query_connection(&database)?
-            };
-            let batches = Batches::stream(&connection, &sql)?;
-            decode(&connection, batches)
+        self.with_query_connection(isolated, move |connection| {
+            decode(connection, Batches::stream(connection, &sql)?)
         })
-        .await?
+        .await
     }
+}
+
+/// On an isolated connection, release each batch's large Parquet footers
+/// before the next statement. Apply global deduplication only after staging.
+fn stage_history(
+    connection: &Connection,
+    paths: &[String],
+    schema: &str,
+    projection: &str,
+    filters: &str,
+) -> Result<(), Error> {
+    connection.execute_batch(&format!("CREATE TEMP TABLE parquet_data AS {schema}"))?;
+    for files in paths.chunks(HISTORY_FILES_PER_SCAN) {
+        connection.execute_batch(&format!(
+            "INSERT INTO parquet_data BY NAME
+                     SELECT {projection} FROM (
+                         {schema}
+                         UNION ALL BY NAME
+                         SELECT * FROM read_parquet([{}], union_by_name = true, filename = true)
+                     ) {filters}",
+            sql_string_list(files)
+        ))?;
+    }
+    Ok(())
 }
 
 /// The Arrow batches of a streaming query, fetched from DuckDB as they are
@@ -2237,11 +2269,7 @@ impl WeatherData for WeatherAccess {
         self.query_history(
             file_paths,
             OBSERVATION_SOURCE_COLUMNS,
-            "station_id, generated_at, temperature_value, wind_speed, wind_direction,
-             dewpoint_value, precip_in, temperature_unit_code, wx_string, filename,
-             dewpoint_unit_code, quality_status, quality_reason, validation_version,
-             raw_text, wind_speed_unit_code, wind_direction_unit_code, precip_unit_code,
-             metar_type, quality_metrics",
+            OBSERVATION_HISTORY_COLUMNS,
             format!("{station_filter} {time_filter}"),
             query_sql,
             move |batches| decode_daily(batches, &unit),
