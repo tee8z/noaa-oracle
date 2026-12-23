@@ -1,6 +1,6 @@
 //! Parquet file discovery and streaming from local disk or S3.
 //!
-//! File names follow `<observations|forecasts>_<rfc3339>.parquet` and are
+//! File names follow `<observations|forecasts|storms>_<rfc3339>.parquet` and are
 //! stored under a `YYYY-MM-DD` directory of their generation date. Names that
 //! do not match are ignored on listing and rejected on upload, because the
 //! oracle interpolates them into DuckDB `read_parquet` calls.
@@ -19,12 +19,15 @@ use utoipa::IntoParams;
 
 #[derive(Clone, Deserialize, Serialize, IntoParams)]
 pub struct FileParams {
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub start: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "time::serde::rfc3339::option")]
     pub end: Option<OffsetDateTime>,
     pub observations: Option<bool>,
     pub forecasts: Option<bool>,
+    /// Research-only bulk evidence. Existing listings omit these unless explicitly requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storms: Option<bool>,
 }
 
 pub struct FileAccess {
@@ -35,6 +38,7 @@ pub struct FileAccess {
 pub enum FileKind {
     Observations,
     Forecasts,
+    Storms,
 }
 
 impl FileKind {
@@ -42,6 +46,7 @@ impl FileKind {
         match self {
             FileKind::Observations => "observations",
             FileKind::Forecasts => "forecasts",
+            FileKind::Storms => "storms",
         }
     }
 }
@@ -63,6 +68,7 @@ impl ParquetFileName {
         let kind = match prefix {
             "observations" => FileKind::Observations,
             "forecasts" => FileKind::Forecasts,
+            "storms" => FileKind::Storms,
             _ => return Err(invalid()),
         };
         if !timestamp
@@ -79,8 +85,13 @@ impl ParquetFileName {
         let wanted = match self.kind {
             FileKind::Observations => params.observations,
             FileKind::Forecasts => params.forecasts,
+            FileKind::Storms => {
+                return params.storms == Some(true) && is_time_in_range(self.generated_at, params);
+            }
         };
-        let any_kind = params.forecasts.is_none() && params.observations.is_none();
+        let any_kind = params.forecasts.is_none()
+            && params.observations.is_none()
+            && params.storms != Some(true);
         (any_kind || wanted == Some(true)) && is_time_in_range(self.generated_at, params)
     }
 }
@@ -385,6 +396,7 @@ mod tests {
             end: Some(OffsetDateTime::parse(end, &Rfc3339).unwrap()),
             observations: Some(true),
             forecasts: Some(false),
+            storms: None,
         }
     }
 
@@ -471,18 +483,35 @@ mod tests {
             "observations_2026-01-21T10:00:00Z.parquet",
             "forecasts_2026-01-21T10:00:00Z.parquet",
             "notes.txt",
+            "storms_2026-01-21T10:00:00Z.parquet",
             "forecasts_2026-01-21T10:00:00Z.parquet.tmp",
         ] {
             std::fs::write(day.join(name), b"").unwrap();
         }
         std::fs::create_dir_all(directory.path().join("scratch")).unwrap();
         let access = FileAccess::new(directory.path().to_string_lossy().into_owned());
+        let storms = access
+            .grab_file_names(FileParams {
+                start: None,
+                end: None,
+                observations: None,
+                forecasts: None,
+                storms: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(storms, ["storms_2026-01-21T10:00:00Z.parquet"]);
+        assert_eq!(
+            ParquetFileName::parse(&storms[0]).unwrap().to_string(),
+            storms[0]
+        );
         let mut all = access
             .grab_file_names(FileParams {
                 start: None,
                 end: None,
                 observations: None,
                 forecasts: None,
+                storms: None,
             })
             .await
             .unwrap();
@@ -500,6 +529,7 @@ mod tests {
                 end: Some(OffsetDateTime::parse("2026-01-22T00:00:00Z", &Rfc3339).unwrap()),
                 observations: Some(false),
                 forecasts: Some(true),
+                storms: None,
             })
             .await
             .unwrap();
@@ -650,6 +680,7 @@ mod tests {
             end: None,
             observations: Some(true),
             forecasts: None,
+            storms: None,
         };
         assert!(obs.matches(&only_obs));
         assert!(!fc.matches(&only_obs));
@@ -659,6 +690,7 @@ mod tests {
             end: None,
             observations: None,
             forecasts: Some(true),
+            storms: None,
         };
         assert!(!obs.matches(&only_fc));
         assert!(fc.matches(&only_fc));

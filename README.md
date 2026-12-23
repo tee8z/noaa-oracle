@@ -160,6 +160,8 @@ min_forecast_coverage = 0.8
 retention_days = 7
 ```
 
+For optional bulk storm evidence, see [the storm archive](docs/storm-archive.md).
+
 Each run writes `forecasts_<rfc3339>.parquet` and
 `observations_<rfc3339>.parquet`, uploads them as signed raw parquet
 bodies, and keeps any file the oracle has not accepted for retry on the

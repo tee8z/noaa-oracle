@@ -176,6 +176,7 @@ async fn unreadable_dated_weather_directory_fails_closed() {
         ),
         observations: Some(true),
         forecasts: Some(false),
+        storms: None,
     };
     let result = access.grab_file_names(params).await;
 

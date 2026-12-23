@@ -88,6 +88,7 @@ impl From<&ForecastRequest> for FileParams {
             end: value.end,
             observations: Some(false),
             forecasts: Some(true),
+            storms: None,
         }
     }
 }
@@ -118,6 +119,7 @@ impl From<&ObservationRequest> for FileParams {
             end: value.end,
             observations: Some(true),
             forecasts: Some(false),
+            storms: None,
         }
     }
 }

@@ -45,6 +45,7 @@ pub(super) async fn forecasts_data(
         ),
         observations: Some(false),
         forecasts: Some(true),
+        storms: None,
     };
     if matches!((file_params.start, file_params.end), (Some(start), Some(end)) if start > end) {
         return Ok(vec![]);

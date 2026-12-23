@@ -15,7 +15,11 @@ use std::{io, path::Path as FsPath, sync::Arc};
 use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::{AppState, auth::SignedUploader, file_access::ParquetFileName};
+use crate::{
+    AppState,
+    auth::SignedUploader,
+    file_access::{FileKind, ParquetFileName},
+};
 
 /// Every parquet file starts and ends with this magic.
 const PARQUET_MAGIC: &[u8] = b"PAR1";
@@ -24,7 +28,7 @@ const PARQUET_MAGIC: &[u8] = b"PAR1";
     post,
     path = "/file/{file_name}",
     params(
-         ("file_name" = String, Path, description = "`observations_<rfc3339>.parquet` or `forecasts_<rfc3339>.parquet`"),
+         ("file_name" = String, Path, description = "`observations_<rfc3339>.parquet`, `forecasts_<rfc3339>.parquet` or `storms_<rfc3339>.parquet`"),
     ),
     request_body(content = Vec<u8>, content_type = "application/vnd.apache.parquet"),
     responses(
@@ -67,6 +71,10 @@ pub async fn upload(
     }
     info!("stored {file} ({:.3} MiB)", body.len() as f64 / 1_048_576.0);
     state.metrics().upload_accepted(file.kind);
+    // Research files cannot settle events or change the station cache.
+    if file.kind == FileKind::Storms {
+        return StatusCode::CREATED.into_response();
+    }
     state.file_added();
     state.new_data();
     // New data may settle events; a pass already running will see it next time.
@@ -176,6 +184,21 @@ mod tests {
         let (state, background, shutdown, writer) = test_state(&dir, weather_dir).await;
 
         let name = "observations_2026-01-21T10:00:00Z.parquet";
+        let storms = "storms_2026-01-21T10:00:00Z.parquet";
+        let generation = state.data_generation();
+        for expected in [StatusCode::CREATED, StatusCode::CONFLICT] {
+            assert_eq!(
+                upload(
+                    State(state.clone()),
+                    Path(storms.into()),
+                    signed_body(b"PAR1PAR1")
+                )
+                .await
+                .status(),
+                expected
+            );
+        }
+        assert_eq!(state.data_generation(), generation);
         // Short 4-byte "PAR1" starts & ends with PAR1 but len < 8 (kills < -> ==, * -> /, || -> &&).
         assert_eq!(
             upload(
