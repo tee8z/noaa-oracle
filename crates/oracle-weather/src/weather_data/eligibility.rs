@@ -425,6 +425,7 @@ impl WeatherAccess {
                 end: Some(now.to_offset(UtcOffset::UTC)),
                 observations: Some(true),
                 forecasts: Some(false),
+                storms: None,
             })
             .await?;
         let files = self.file_access.build_file_paths(names);

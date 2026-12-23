@@ -1217,6 +1217,7 @@ fn forecast_file_params(
         ),
         observations: Some(false),
         forecasts: Some(true),
+        storms: None,
     }
 }
 
@@ -1235,6 +1236,7 @@ fn observation_file_params(req: &ObservationRequest, now: OffsetDateTime) -> Fil
         ),
         observations: Some(true),
         forecasts: Some(false),
+        storms: None,
     }
 }
 
@@ -2289,6 +2291,7 @@ impl WeatherData for WeatherAccess {
                 end: None,
                 observations: Some(true),
                 forecasts: Some(false),
+                storms: None,
             })
             .await?
             .into_iter()
@@ -2383,6 +2386,7 @@ impl WeatherData for WeatherAccess {
                 end: Some(now),
                 observations: Some(false),
                 forecasts: Some(true),
+                storms: None,
             })
             .await?
             .iter()
@@ -5594,6 +5598,7 @@ mod tests {
                 end: None,
                 observations: Some(false),
                 forecasts: Some(true),
+                storms: None,
             })
             .await
             .unwrap();

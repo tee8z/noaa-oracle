@@ -291,7 +291,11 @@ impl Metrics {
         for result in ["completed", "failed"] {
             metrics.etl_runs.with_label_values(&[result]);
         }
-        for kind in [FileKind::Forecasts, FileKind::Observations] {
+        for kind in [
+            FileKind::Forecasts,
+            FileKind::Observations,
+            FileKind::Storms,
+        ] {
             metrics.uploads.with_label_values(&[kind_label(kind)]);
         }
         for state in EVENT_STATES {
@@ -533,6 +537,7 @@ fn kind_label(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Forecasts => "forecasts",
         FileKind::Observations => "observations",
+        FileKind::Storms => "storms",
     }
 }
 
@@ -579,6 +584,7 @@ pub async fn latest_files(weather_dir: &Path) -> LatestFiles {
             let newest = match parsed.kind {
                 FileKind::Forecasts => &mut latest.forecast,
                 FileKind::Observations => &mut latest.observation,
+                FileKind::Storms => continue,
             };
             if newest.is_none_or(|time| time < parsed.generated_at) {
                 *newest = Some(parsed.generated_at);

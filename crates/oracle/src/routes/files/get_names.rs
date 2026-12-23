@@ -110,6 +110,7 @@ mod tests {
             end: Some(anchor),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state.clone()), Query(default_start))
@@ -123,6 +124,7 @@ mod tests {
             end: Some(anchor),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state.clone()), Query(equal))
@@ -136,6 +138,7 @@ mod tests {
             end: Some(anchor),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state.clone()), Query(ordered))
@@ -149,6 +152,7 @@ mod tests {
             end: Some(anchor - Duration::days(1)),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state.clone()), Query(reversed))
@@ -162,6 +166,7 @@ mod tests {
             end: Some(anchor),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state.clone()), Query(exact_max))
@@ -173,6 +178,7 @@ mod tests {
             end: Some(anchor),
             observations: None,
             forecasts: None,
+            storms: None,
         };
         assert!(
             files(Audience::Public, State(state), Query(over_max))
