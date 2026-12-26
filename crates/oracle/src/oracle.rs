@@ -1911,6 +1911,108 @@ fn validate_lines(
     }
 }
 
+#[derive(Debug)]
+struct AdjustedCoverageBlock(String);
+
+impl std::fmt::Display for AdjustedCoverageBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdjustedCoverageBlock {}
+
+enum AdjustedPairFailure {
+    Coverage(String),
+    DataQuality {
+        rejected_reports: u64,
+        unverified_reports: u64,
+    },
+    BaselineUnavailable(String),
+    Missing(&'static str),
+}
+
+impl AdjustedPairFailure {
+    fn reason(&self) -> String {
+        match self {
+            Self::Coverage(reason) => reason.clone(),
+            Self::DataQuality {
+                rejected_reports,
+                unverified_reports,
+            } => format!(
+                "observation quality ({rejected_reports} rejected, {unverified_reports} unverified)"
+            ),
+            Self::BaselineUnavailable(detail) => format!("baseline unavailable ({detail})"),
+            Self::Missing(reason) => (*reason).into(),
+        }
+    }
+}
+
+struct IncompleteStation<'a> {
+    target: &'a str,
+    failures: Vec<(&'a str, AdjustedPairFailure)>,
+}
+
+impl IncompleteStation<'_> {
+    fn has_baseline_unavailable(&self) -> bool {
+        self.failures
+            .iter()
+            .any(|(_, failure)| matches!(failure, AdjustedPairFailure::BaselineUnavailable(_)))
+    }
+
+    fn is_coverage_only(&self) -> bool {
+        !self.failures.is_empty()
+            && self
+                .failures
+                .iter()
+                .all(|(_, failure)| matches!(failure, AdjustedPairFailure::Coverage(_)))
+    }
+
+    fn summary(&self) -> String {
+        let mut grouped: Vec<(Vec<&str>, String)> = Vec::new();
+        for (metric, failure) in &self.failures {
+            let reason = failure.reason();
+            if let Some((metrics, _)) = grouped.iter_mut().find(|(_, existing)| existing == &reason)
+            {
+                metrics.push(metric);
+            } else {
+                grouped.push((vec![*metric], reason));
+            }
+        }
+        let parts: Vec<String> = grouped
+            .into_iter()
+            .map(|(metrics, reason)| format!("{}: {reason}", metrics.join(", ")))
+            .collect();
+        format!("{} ({})", self.target, parts.join("; "))
+    }
+}
+
+fn classify_adjusted_block(incomplete: &[IncompleteStation<'_>]) -> SourceError {
+    let details = incomplete
+        .iter()
+        .map(IncompleteStation::summary)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let baseline_unavailable_stations = incomplete
+        .iter()
+        .filter(|station| station.has_baseline_unavailable())
+        .count();
+    if baseline_unavailable_stations > 1 {
+        return SourceError::BaselineUnavailable(format!(
+            "at least two adjusted Showdown stations ({details})"
+        ));
+    }
+    let message =
+        format!("adjusted Showdown requires four complete stations; incomplete: {details}");
+    if incomplete
+        .iter()
+        .all(|station| station.has_baseline_unavailable() || station.is_coverage_only())
+    {
+        return SourceError::Coverage(Box::new(AdjustedCoverageBlock(message)));
+    }
+    SourceError::SettlementBlocked(message)
+}
+
 /// Every enabled pair must occur exactly once with finite values. An absent
 /// station, forecast, metric, or duplicate cannot become an all-zero refund.
 async fn adjusted_readings(
@@ -1939,9 +2041,9 @@ async fn adjusted_readings(
         Err(other) => return Err(other),
     }
     let mut verified = Vec::new();
-    let mut incomplete_stations = 0;
+    let mut incomplete = Vec::new();
     for target in &event.locations {
-        let mut complete = true;
+        let mut failures = Vec::new();
         for metric in &event.metrics {
             let result = source
                 .settlement_readings_with_lines(
@@ -1958,36 +2060,73 @@ async fn adjusted_readings(
                         .into_iter()
                         .filter(|r| &r.target == target && &r.metric == metric);
                     match (pair.next(), pair.next()) {
-                        (Some(r), None)
-                            if r.observed.is_some_and(f64::is_finite)
-                                && r.baseline.is_some_and(f64::is_finite) =>
-                        {
-                            verified.push(r)
-                        }
+                        (Some(r), None) => match (
+                            r.baseline.is_some_and(f64::is_finite),
+                            r.observed.is_some_and(f64::is_finite),
+                        ) {
+                            (true, true) => verified.push(r),
+                            (false, false) => failures.push((
+                                metric.as_str(),
+                                AdjustedPairFailure::Missing("missing baseline and observation"),
+                            )),
+                            (false, true) => failures.push((
+                                metric.as_str(),
+                                AdjustedPairFailure::Missing("missing baseline"),
+                            )),
+                            (true, false) => failures.push((
+                                metric.as_str(),
+                                AdjustedPairFailure::Missing("missing observation"),
+                            )),
+                        },
                         (_, Some(_)) => {
                             return Err(SourceError::SettlementBlocked(format!(
                                 "duplicate reading for {target}/{metric}"
                             )));
                         }
-                        _ => complete = false,
+                        (None, None) => {
+                            failures.push((
+                                metric.as_str(),
+                                AdjustedPairFailure::Missing("missing reading"),
+                            ));
+                        }
                     }
                 }
-                Err(
-                    SourceError::Coverage(_)
-                    | SourceError::DataQuality { .. }
-                    | SourceError::BaselineUnavailable(_),
-                ) => complete = false,
+                Err(SourceError::Coverage(err)) => {
+                    failures.push((
+                        metric.as_str(),
+                        AdjustedPairFailure::Coverage(err.to_string()),
+                    ));
+                }
+                Err(SourceError::DataQuality {
+                    rejected_reports,
+                    unverified_reports,
+                }) => {
+                    failures.push((
+                        metric.as_str(),
+                        AdjustedPairFailure::DataQuality {
+                            rejected_reports,
+                            unverified_reports,
+                        },
+                    ));
+                }
+                Err(SourceError::BaselineUnavailable(detail)) => {
+                    failures.push((
+                        metric.as_str(),
+                        AdjustedPairFailure::BaselineUnavailable(detail),
+                    ));
+                }
                 Err(other) => return Err(other),
             }
         }
-        if !complete {
-            incomplete_stations += 1;
-            if incomplete_stations > 1 {
-                return Err(SourceError::SettlementBlocked(
-                    "adjusted Showdown requires four complete stations".into(),
-                ));
-            }
+        if !failures.is_empty() {
+            incomplete.push(IncompleteStation {
+                target: target.as_str(),
+                failures,
+            });
         }
+    }
+    if incomplete.len() > 1 {
+        return Err(classify_adjusted_block(&incomplete));
     }
     Ok(verified)
 }
@@ -2345,6 +2484,13 @@ mod tests {
 
     struct StubSource {
         rejected: Vec<(String, String)>,
+        coverage_gaps: Vec<(String, String, String)>,
+        missing_baselines: Vec<(String, String)>,
+        missing_observations: Vec<(String, String)>,
+        nonfinite_baselines: Vec<(String, String)>,
+        absent_readings: Vec<(String, String)>,
+        duplicate_readings: Vec<(String, String)>,
+        hard_errors: Vec<(String, String, &'static str)>,
         planned: Mutex<Vec<PlannedBaseline>>,
         fail_baseline_unavailable: std::sync::atomic::AtomicBool,
     }
@@ -2354,6 +2500,13 @@ mod tests {
             Self {
                 planned: Mutex::new(Vec::new()),
                 rejected: Vec::new(),
+                coverage_gaps: Vec::new(),
+                missing_baselines: Vec::new(),
+                missing_observations: Vec::new(),
+                nonfinite_baselines: Vec::new(),
+                absent_readings: Vec::new(),
+                duplicate_readings: Vec::new(),
+                hard_errors: Vec::new(),
                 fail_baseline_unavailable: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -2421,6 +2574,38 @@ mod tests {
             _required_collected_after: OffsetDateTime,
             metrics: &[String],
         ) -> Result<Vec<Reading>, SourceError> {
+            // Only trigger hard_errors on single-target per-pair fallback queries
+            // so tests can exercise hard errors encountered AFTER earlier
+            // stations have already failed in the fallback loop.
+            if targets.len() == 1
+                && let Some((station, _, kind)) =
+                    self.hard_errors.iter().find(|(station, metric, _)| {
+                        targets.contains(station) && metrics.contains(metric)
+                    })
+            {
+                return Err(match *kind {
+                    "unavailable" => SourceError::Unavailable(Box::new(std::io::Error::other(
+                        "archive io failed",
+                    ))),
+                    "invalid_target" => SourceError::InvalidTarget {
+                        target: station.clone(),
+                        reason: "unknown station".into(),
+                    },
+                    "settlement_blocked" => {
+                        SourceError::SettlementBlocked("unexpected settlement block".into())
+                    }
+                    other => panic!("unknown hard error kind: {other}"),
+                });
+            }
+            if let Some((station, metric)) = self
+                .missing_baselines
+                .iter()
+                .find(|(station, metric)| targets.contains(station) && metrics.contains(metric))
+            {
+                return Err(SourceError::BaselineUnavailable(format!(
+                    "{station}/{metric}"
+                )));
+            }
             if self
                 .rejected
                 .iter()
@@ -2431,7 +2616,50 @@ mod tests {
                     unverified_reports: 0,
                 });
             }
-            self.readings(window, targets).await
+            if let Some((_, _, reason)) = self
+                .coverage_gaps
+                .iter()
+                .find(|(station, metric, _)| targets.contains(station) && metrics.contains(metric))
+            {
+                return Err(SourceError::Coverage(Box::new(AdjustedCoverageBlock(
+                    reason.clone(),
+                ))));
+            }
+            let mut rows = self.readings(window, targets).await?;
+            rows.retain(|row| {
+                !self
+                    .absent_readings
+                    .iter()
+                    .any(|(station, metric)| station == &row.target && metric == &row.metric)
+            });
+            for row in &mut rows {
+                if self
+                    .missing_observations
+                    .iter()
+                    .any(|(station, metric)| station == &row.target && metric == &row.metric)
+                {
+                    row.observed = None;
+                }
+                if self
+                    .nonfinite_baselines
+                    .iter()
+                    .any(|(station, metric)| station == &row.target && metric == &row.metric)
+                {
+                    row.baseline = Some(f64::NAN);
+                }
+            }
+            let mut dupes = Vec::new();
+            for row in &rows {
+                if self
+                    .duplicate_readings
+                    .iter()
+                    .any(|(station, metric)| station == &row.target && metric == &row.metric)
+                {
+                    dupes.push(row.clone());
+                }
+            }
+            rows.extend(dupes);
+            Ok(rows)
         }
 
         async fn planned_baselines(
@@ -2474,10 +2702,246 @@ mod tests {
             8
         );
         source.rejected.push(("KBBB".into(), "m1".into()));
-        assert!(matches!(
-            adjusted_readings(&source, &event, window, &[]).await,
-            Err(SourceError::SettlementBlocked(_))
+        let err = adjusted_readings(&source, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::SettlementBlocked(message) = err else {
+            panic!("expected SettlementBlocked, got {err:?}");
+        };
+        assert!(
+            message.contains("KAAA (m1, m2: observation quality (1 rejected, 0 unverified))"),
+            "{message}"
+        );
+        assert!(
+            message.contains("KBBB (m1: observation quality (1 rejected, 0 unverified))"),
+            "{message}"
+        );
+        assert!(!message.contains("KCCC"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn adjusted_readings_classify_and_name_all_incomplete_stations() {
+        let mut event = event(2);
+        event.locations = ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE"]
+            .map(String::from)
+            .to_vec();
+        event.metrics = vec!["m1".into(), "m2".into()];
+        let window = ObservationWindow {
+            start: event.start_observation_date,
+            end: event.end_observation_date,
+        };
+
+        // 1) Coverage-only failures across 3 stations stay SourceError::Coverage
+        //    and name every failing station (not just the first two), grouping
+        //    identical reasons per station.
+        let mut coverage_only = StubSource::new();
+        coverage_only
+            .coverage_gaps
+            .push(("KAAA".into(), "m1".into(), "gap > 90m".into()));
+        coverage_only
+            .coverage_gaps
+            .push(("KAAA".into(), "m2".into(), "gap > 90m".into()));
+        coverage_only.coverage_gaps.push((
+            "KBBB".into(),
+            "m2".into(),
+            "window end unchecked".into(),
         ));
+        coverage_only
+            .coverage_gaps
+            .push(("KDDD".into(), "m1".into(), "gap > 4h".into()));
+        let err = adjusted_readings(&coverage_only, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::Coverage(inner) = err else {
+            panic!("expected Coverage, got {err:?}");
+        };
+        let message = inner.to_string();
+        assert!(message.contains("KAAA (m1, m2: gap > 90m)"), "{message}");
+        assert!(
+            message.contains("KBBB (m2: window end unchecked)"),
+            "{message}"
+        );
+        assert!(message.contains("KDDD (m1: gap > 4h)"), "{message}");
+        assert!(!message.contains("KCCC"), "{message}");
+
+        // 2) One permanent BaselineUnavailable + one Coverage station stays
+        //    retryable as SourceError::Coverage so the event can still settle
+        //    if the coverage station recovers.
+        let mut one_baseline_one_coverage = StubSource::new();
+        one_baseline_one_coverage
+            .missing_baselines
+            .push(("KAAA".into(), "m1".into()));
+        one_baseline_one_coverage.coverage_gaps.push((
+            "KBBB".into(),
+            "m2".into(),
+            "gap > 90m".into(),
+        ));
+        let err = adjusted_readings(&one_baseline_one_coverage, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::Coverage(inner) = err else {
+            panic!("expected Coverage for 1 baseline + 1 coverage, got {err:?}");
+        };
+        let message = inner.to_string();
+        assert!(
+            message.contains("KAAA (m1: baseline unavailable (KAAA/m1))"),
+            "{message}"
+        );
+        assert!(message.contains("KBBB (m2: gap > 90m)"), "{message}");
+
+        // 3) Two BaselineUnavailable stations make settlement permanently
+        //    impossible and return SourceError::BaselineUnavailable.
+        let mut two_baselines = StubSource::new();
+        two_baselines
+            .missing_baselines
+            .push(("KAAA".into(), "m1".into()));
+        two_baselines
+            .missing_baselines
+            .push(("KBBB".into(), "m2".into()));
+        let err = adjusted_readings(&two_baselines, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::BaselineUnavailable(detail) = err else {
+            panic!("expected BaselineUnavailable, got {err:?}");
+        };
+        assert!(
+            detail.contains("KAAA (m1: baseline unavailable (KAAA/m1))"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("KBBB (m2: baseline unavailable (KBBB/m2))"),
+            "{detail}"
+        );
+
+        // 4) Coverage + DataQuality stays SettlementBlocked so operator review
+        //    is not hidden behind source_coverage.
+        let mut coverage_and_quality = StubSource::new();
+        coverage_and_quality
+            .coverage_gaps
+            .push(("KAAA".into(), "m1".into(), "gap > 90m".into()));
+        coverage_and_quality
+            .rejected
+            .push(("KBBB".into(), "m2".into()));
+        let err = adjusted_readings(&coverage_and_quality, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::SettlementBlocked(message) = err else {
+            panic!("expected SettlementBlocked for coverage + quality, got {err:?}");
+        };
+        assert!(message.contains("KAAA (m1: gap > 90m)"), "{message}");
+        assert!(
+            message.contains("KBBB (m2: observation quality (1 rejected, 0 unverified))"),
+            "{message}"
+        );
+
+        // 5) Coverage + missing observation stays SettlementBlocked and names
+        //    the missing observation explicitly.
+        let mut coverage_and_missing = StubSource::new();
+        coverage_and_missing
+            .coverage_gaps
+            .push(("KAAA".into(), "m1".into(), "gap > 90m".into()));
+        coverage_and_missing
+            .missing_observations
+            .push(("KBBB".into(), "m2".into()));
+        let err = adjusted_readings(&coverage_and_missing, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::SettlementBlocked(message) = err else {
+            panic!("expected SettlementBlocked for coverage + missing, got {err:?}");
+        };
+        assert!(message.contains("KAAA (m1: gap > 90m)"), "{message}");
+        assert!(
+            message.contains("KBBB (m2: missing observation)"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adjusted_readings_handle_missing_nonfinite_duplicates_and_hard_errors() {
+        let mut event = event(2);
+        event.locations = ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE"]
+            .map(String::from)
+            .to_vec();
+        event.metrics = vec!["m1".into(), "m2".into()];
+        let window = ObservationWindow {
+            start: event.start_observation_date,
+            end: event.end_observation_date,
+        };
+
+        // 1) Non-finite baseline, both baseline+observation missing, and absent
+        //    reading row each map to explicit reasons under SettlementBlocked.
+        let mut missing_variants = StubSource::new();
+        missing_variants
+            .nonfinite_baselines
+            .push(("KAAA".into(), "m1".into()));
+        missing_variants
+            .nonfinite_baselines
+            .push(("KAAA".into(), "m2".into()));
+        missing_variants
+            .missing_observations
+            .push(("KAAA".into(), "m2".into()));
+        missing_variants
+            .absent_readings
+            .push(("KBBB".into(), "m1".into()));
+        let err = adjusted_readings(&missing_variants, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::SettlementBlocked(message) = err else {
+            panic!("expected SettlementBlocked, got {err:?}");
+        };
+        assert!(
+            message.contains("KAAA (m1: missing baseline; m2: missing baseline and observation)"),
+            "{message}"
+        );
+        assert!(message.contains("KBBB (m1: missing reading)"), "{message}");
+
+        // 2) Duplicate reading on a later station is rejected even after two
+        //    earlier stations already failed with coverage gaps.
+        let mut duplicate = StubSource::new();
+        duplicate
+            .coverage_gaps
+            .push(("KAAA".into(), "m1".into(), "gap > 90m".into()));
+        duplicate
+            .coverage_gaps
+            .push(("KBBB".into(), "m1".into(), "gap > 90m".into()));
+        duplicate
+            .duplicate_readings
+            .push(("KCCC".into(), "m2".into()));
+        let err = adjusted_readings(&duplicate, &event, window, &[])
+            .await
+            .unwrap_err();
+        let SourceError::SettlementBlocked(message) = err else {
+            panic!("expected duplicate SettlementBlocked, got {err:?}");
+        };
+        assert_eq!(message, "duplicate reading for KCCC/m2");
+
+        // 3) Unexpected hard errors (Unavailable, InvalidTarget, SettlementBlocked)
+        //    on a later station propagate instead of being masked as Coverage.
+        for kind in ["unavailable", "invalid_target", "settlement_blocked"] {
+            let mut source = StubSource::new();
+            source
+                .coverage_gaps
+                .push(("KAAA".into(), "m1".into(), "gap > 90m".into()));
+            source
+                .coverage_gaps
+                .push(("KBBB".into(), "m1".into(), "gap > 90m".into()));
+            source.hard_errors.push(("KCCC".into(), "m1".into(), kind));
+            let err = adjusted_readings(&source, &event, window, &[])
+                .await
+                .unwrap_err();
+            match (kind, err) {
+                ("unavailable", SourceError::Unavailable(inner)) => {
+                    assert!(inner.to_string().contains("archive io failed"), "{inner}");
+                }
+                ("invalid_target", SourceError::InvalidTarget { target, .. }) => {
+                    assert_eq!(target, "KCCC");
+                }
+                ("settlement_blocked", SourceError::SettlementBlocked(msg)) => {
+                    assert_eq!(msg, "unexpected settlement block");
+                }
+                (expected, got) => panic!("expected {expected}, got {got:?}"),
+            }
+        }
     }
 
     fn test_line(target: &str, metric: &str, lower: f64, upper: f64) -> Line {

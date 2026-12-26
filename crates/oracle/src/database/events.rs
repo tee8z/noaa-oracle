@@ -682,7 +682,9 @@ impl EventStore {
                     AS blocked_on_source_coverage,
                 COALESCE(SUM(e.signing_date + ?1 > ?2 AND b.code IS 'baseline_unavailable'), 0)
                     AS unsettleable,
-                MIN(CASE WHEN e.signing_date + ?1 > ?2 AND b.source_coverage IS NOT 1
+                MIN(CASE WHEN e.signing_date + ?1 > ?2
+                    AND b.source_coverage IS NOT 1
+                    AND b.code IS NOT 'baseline_unavailable'
                     THEN e.signing_date END) AS oldest_attestable_signing_date
              FROM events e LEFT JOIN event_settlement_blocks b ON b.event_id = e.id
              WHERE e.attestation IS NULL AND e.end_observation_date <= ?2
