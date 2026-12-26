@@ -1809,6 +1809,209 @@ async fn adjusted_showdown_attests_the_winner_by_surviving_points() {
     assert_attests(&app, &signed, &[0]);
 }
 
+/// When two stations in an adjusted Showdown fail solely due to observation
+/// coverage, the settlement block names both stations and counts under
+/// `oracle_events_blocked_on_source_coverage` instead of aging the attestable
+/// gauge (`OracleAttestationOverdue`).
+#[tokio::test]
+async fn adjusted_showdown_coverage_block_names_stations_and_counts_as_source_coverage() {
+    use oracle::scoring::ScoringRules;
+    let locations = ["KORD", "KSAW", "KJXN", "KARB", "KMTO"];
+    let metrics = ["temp_high", "temp_low", "wind_speed"];
+    let mut weather = MockWeatherAccess::new();
+    set_forecasts(&mut weather, |request, stations| {
+        let values = stations
+            .iter()
+            .map(|s| (s.as_str(), 70, 50, 10))
+            .collect::<Vec<_>>();
+        Ok(forecasts_in_window(request, &values))
+    });
+    set_observations(&mut weather, |_, stations| {
+        let missing: Vec<String> = stations
+            .iter()
+            .filter(|s| matches!(s.as_str(), "KORD" | "KSAW"))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(oracle::weather_data::Error::ObservationCoverage {
+                stations: missing,
+                reason: "usable reports have a gap longer than 90 minutes".into(),
+            });
+        }
+        Ok(stations
+            .iter()
+            .map(|s| observation(s, 70.0, 50.0, 10))
+            .collect())
+    });
+    let app = spawn_app(Arc::new(weather)).await;
+    let now = app.clock.now();
+    let fits = metrics
+        .iter()
+        .map(|m| fitted_line(now, "", m, -1.5, 1.5))
+        .collect();
+    app.state
+        .database
+        .replace_line_fits("noaa_weather", 24, fits)
+        .await
+        .unwrap();
+    let create = oracle::CreateEvent {
+        locations: locations.map(String::from).to_vec(),
+        total_allowed_entries: 2,
+        number_of_values_per_entry: 9,
+        scoring_rules: Some(ScoringRules::ShowdownAdjusted),
+        ..event_at(now)
+    };
+    let (status, body) = app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+    let entries = [0, 1].map(|start| {
+        let mut picks = Vec::new();
+        for station in &locations[start..start + 3] {
+            for metric in metrics {
+                picks.push(pick(station, metric, "Par"));
+            }
+        }
+        picks[0]["captain"] = json!(true);
+        json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": picks})
+    });
+    let (status, body) = app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    app.clock.set(event.signing_date + Duration::seconds(60));
+    app.run_etl().await;
+
+    let blocked = fetch(&app, event.id).await;
+    assert!(blocked.attestation.is_none());
+    let block = blocked.settlement_block.expect("settlement block recorded");
+    assert_eq!(block.code, "source_unavailable");
+    assert!(block.message.contains("KORD"), "{}", block.message);
+    assert!(block.message.contains("KSAW"), "{}", block.message);
+    assert!(
+        block
+            .message
+            .contains("usable reports have a gap longer than 90 minutes"),
+        "{}",
+        block.message
+    );
+    assert!(!block.message.contains("KJXN"), "{}", block.message);
+
+    let text = app.metrics().await;
+    assert_eq!(metric(&text, "oracle_events_awaiting_attestation"), 1);
+    assert_eq!(metric(&text, "oracle_events_blocked_on_source_coverage"), 1);
+    assert_eq!(
+        metric(
+            &text,
+            "oracle_oldest_event_awaiting_attestation_age_seconds"
+        ),
+        60
+    );
+    assert_eq!(
+        metric(&text, "oracle_oldest_attestable_event_age_seconds"),
+        0
+    );
+}
+
+/// When two stations in an adjusted Showdown lack forecast baselines at
+/// settlement, the event is recorded as `baseline_unavailable`, increments
+/// both `oracle_events_blocked_on_source_coverage` and
+/// `oracle_events_unsettleable`, and leaves
+/// `oracle_oldest_attestable_event_age_seconds` at zero.
+#[tokio::test]
+async fn adjusted_showdown_two_missing_baselines_are_unsettleable_and_not_attestable() {
+    use oracle::scoring::ScoringRules;
+    let locations = ["KORD", "KSAW", "KJXN", "KARB", "KMTO"];
+    let metrics = ["temp_high", "temp_low", "wind_speed"];
+    let drop_baselines = Arc::new(AtomicBool::new(false));
+    let drop = drop_baselines.clone();
+    let mut weather = MockWeatherAccess::new();
+    set_forecasts(&mut weather, move |request, stations| {
+        let values = stations
+            .iter()
+            .map(|s| (s.as_str(), 70, 50, 10))
+            .collect::<Vec<_>>();
+        let mut rows = forecasts_in_window(request, &values);
+        if drop.load(Ordering::SeqCst) {
+            for row in &mut rows {
+                if matches!(row.station_id.as_str(), "KORD" | "KSAW") {
+                    row.wind_speed = None;
+                }
+            }
+        }
+        Ok(rows)
+    });
+    set_observations(&mut weather, |_, stations| {
+        Ok(stations
+            .iter()
+            .map(|s| observation(s, 70.0, 50.0, 10))
+            .collect())
+    });
+    let app = spawn_app(Arc::new(weather)).await;
+    let now = app.clock.now();
+    let fits = metrics
+        .iter()
+        .map(|m| fitted_line(now, "", m, -1.5, 1.5))
+        .collect();
+    app.state
+        .database
+        .replace_line_fits("noaa_weather", 24, fits)
+        .await
+        .unwrap();
+    let create = oracle::CreateEvent {
+        locations: locations.map(String::from).to_vec(),
+        total_allowed_entries: 2,
+        number_of_values_per_entry: 9,
+        scoring_rules: Some(ScoringRules::ShowdownAdjusted),
+        ..event_at(now)
+    };
+    let (status, body) = app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+    let entries = [0, 1].map(|start| {
+        let mut picks = Vec::new();
+        for station in &locations[start..start + 3] {
+            for metric in metrics {
+                picks.push(pick(station, metric, "Par"));
+            }
+        }
+        picks[0]["captain"] = json!(true);
+        json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": picks})
+    });
+    let (status, body) = app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    drop_baselines.store(true, Ordering::SeqCst);
+    app.clock.set(event.signing_date + Duration::seconds(60));
+    app.run_etl().await;
+
+    let blocked = fetch(&app, event.id).await;
+    assert!(blocked.attestation.is_none());
+    let block = blocked.settlement_block.expect("settlement block recorded");
+    assert_eq!(block.code, "baseline_unavailable");
+    assert!(block.message.contains("KORD"), "{}", block.message);
+    assert!(block.message.contains("KSAW"), "{}", block.message);
+    assert!(!block.message.contains("KJXN"), "{}", block.message);
+
+    let text = app.metrics().await;
+    assert_eq!(metric(&text, "oracle_events_awaiting_attestation"), 1);
+    assert_eq!(metric(&text, "oracle_events_blocked_on_source_coverage"), 1);
+    assert_eq!(metric(&text, "oracle_events_unsettleable"), 1);
+    assert_eq!(
+        metric(
+            &text,
+            "oracle_oldest_event_awaiting_attestation_age_seconds"
+        ),
+        60
+    );
+    assert_eq!(
+        metric(&text, "oracle_oldest_attestable_event_age_seconds"),
+        0
+    );
+}
+
 /// Without a fitted line, and no pooled one, a `lines` event is refused
 /// rather than scored some other way.
 #[tokio::test]

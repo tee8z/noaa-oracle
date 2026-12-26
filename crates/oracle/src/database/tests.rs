@@ -1065,6 +1065,23 @@ async fn awaiting_attestation_counts_events_blocked_on_source_coverage_apart() {
         Some(attestable.signing_date)
     );
 
+    let unsettleable = SettlementBlock {
+        code: crate::events::BASELINE_UNAVAILABLE.into(),
+        message: "no baseline".into(),
+        ..block.clone()
+    };
+    bounded(database.set_settlement_block(blocked.id, unsettleable, false))
+        .await
+        .unwrap();
+    let awaiting = bounded(database.awaiting_attestation(now)).await.unwrap();
+    assert_eq!(awaiting.count, 2);
+    assert_eq!(awaiting.blocked_on_source_coverage, 1);
+    assert_eq!(awaiting.unsettleable, 1);
+    assert_eq!(
+        awaiting.oldest_attestable_signing_date,
+        Some(attestable.signing_date)
+    );
+
     bounded(database.set_settlement_block(blocked.id, failed, false))
         .await
         .unwrap();
