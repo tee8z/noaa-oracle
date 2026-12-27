@@ -145,10 +145,12 @@ async fn collect_with(
 
     let mut by_domain: BTreeMap<MrmsDomain, Vec<StationCoord>> = BTreeMap::new();
     for (station_id, station) in &stations.city_data {
-        let (Some(lat), Some(lon)) = (station.get_latitude(), station.get_longitude()) else {
-            continue;
-        };
-        let (Ok(lat), Ok(lon)) = (lat.parse::<f64>(), lon.parse::<f64>()) else {
+        // Use full catalog precision rather than `get_latitude`/`get_longitude`,
+        // which round to 2 decimal places for NDFD and can shift MRMS 0.01° cells.
+        let (Ok(lat), Ok(lon)) = (
+            station.latitude.parse::<f64>(),
+            station.longitude.parse::<f64>(),
+        ) else {
             continue;
         };
         if let Some(domain) = MrmsDomain::for_coords(lat, lon) {
@@ -345,4 +347,58 @@ fn truncate_hour(dt: OffsetDateTime) -> OffsetDateTime {
         .and_then(|t| t.replace_second(0))
         .and_then(|t| t.replace_nanosecond(0))
         .unwrap_or(utc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WeatherStation;
+    use time::macros::datetime;
+
+    // Synthetic 2x2 GRIB2 grid (la1=42.0, lo1=272.0 / -88.0, di=0.005, dj=0.005, 25.4 mm).
+    const WET_2025_01_17_16Z: &str = "H4sIAAAAAAAC/3MP8nRiYLjIxAABE4FYlBHKYX/JKCgAZXswM+ABTFAM4TTcaxAwSwExTv0QMCvvYGAQhmKg4axAgoVB07kOrBZiFRvbfyDJym4OBACxKRnLkQAAAA==";
+
+    struct StubFetcher(Vec<u8>);
+
+    #[async_trait]
+    impl Fetcher for StubFetcher {
+        async fn get_bytes(&self, _url: &str) -> Result<(u16, Vec<u8>)> {
+            Ok((200, self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn mrms_collect_uses_full_precision_station_coordinates() {
+        let bytes = STANDARD.decode(WET_2025_01_17_16Z).unwrap();
+        let stations = CityWeather {
+            city_data: [(
+                "KORD".to_string(),
+                WeatherStation {
+                    station_id: "KORD".to_string(),
+                    station_name: "Chicago".to_string(),
+                    state: "IL".to_string(),
+                    iata_id: "ORD".to_string(),
+                    elevation_m: Some(200.0),
+                    // Full precision maps to cell (1, 1); 2dp rounding (42.00, -88.00) shifts to (0, 0).
+                    latitude: "41.9960".to_string(),
+                    longitude: "-87.9960".to_string(),
+                    reports_metar: true,
+                },
+            )]
+            .into(),
+        };
+        let collection = collect_with(
+            &StubFetcher(bytes),
+            &stations,
+            datetime!(2025-01-17 17:05 UTC),
+            1,
+            StdDuration::from_secs(30),
+            None,
+        )
+        .await;
+        assert_eq!(collection.rows.len(), 1);
+        assert_eq!(collection.rows[0].grid_row, 1);
+        assert_eq!(collection.rows[0].grid_col, 1);
+        assert_eq!(collection.rows[0].liquid_in, Some(1.0));
+    }
 }

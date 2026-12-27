@@ -82,7 +82,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-type StationGrid = BTreeMap<String, (u32, u32, Option<f64>)>;
+type GridCell = (u32, u32, Option<f64>);
+type StationGrid = BTreeMap<String, Vec<GridCell>>;
+
+fn round_2dp(value: f64) -> Option<f64> {
+    format!("{value:.2}").parse::<f64>().ok()
+}
 
 /// One replay owns one immutable station selection. Adjacent publications
 /// overlap by several hours. Keep only extracted station values, never grid
@@ -130,16 +135,29 @@ impl<'a> Replay<'a> {
         {
             return None;
         }
-        let coords: Vec<_> = self
-            .stations
-            .iter()
-            .filter(|(_, (lat, lon))| MrmsDomain::for_coords(*lat, *lon) == Some(domain))
-            .map(|(id, (lat, lon))| StationCoord {
-                station_id: id.clone(),
-                latitude: *lat,
-                longitude: *lon,
-            })
-            .collect();
+        let mut coords = Vec::new();
+        for (id, &(lat, lon)) in self.stations {
+            if MrmsDomain::for_coords(lat, lon) == Some(domain) {
+                coords.push(StationCoord {
+                    station_id: id.clone(),
+                    latitude: lat,
+                    longitude: lon,
+                });
+            }
+            // Legacy daemon releases (<= v2.10.2) passed 2-decimal NDFD-rounded
+            // coordinates into MRMS extraction. Allow verifying those archived
+            // receipts against the same SHA-256-verified GRIB2 grid.
+            if let (Some(rlat), Some(rlon)) = (round_2dp(lat), round_2dp(lon))
+                && (rlat != lat || rlon != lon)
+                && MrmsDomain::for_coords(rlat, rlon) == Some(domain)
+            {
+                coords.push(StationCoord {
+                    station_id: id.clone(),
+                    latitude: rlat,
+                    longitude: rlon,
+                });
+            }
+        }
         if coords.is_empty() {
             return None;
         }
@@ -157,12 +175,15 @@ impl<'a> Replay<'a> {
         if grid.valid_end != end {
             return None;
         }
-        let values = Rc::new(
-            grid.stations
-                .into_iter()
-                .map(|s| (s.station_id, (s.grid_row, s.grid_col, s.liquid_in)))
-                .collect::<StationGrid>(),
-        );
+        let mut by_station: StationGrid = BTreeMap::new();
+        for s in grid.stations {
+            let entry = by_station.entry(s.station_id).or_default();
+            let cell = (s.grid_row, s.grid_col, s.liquid_in);
+            if !entry.contains(&cell) {
+                entry.push(cell);
+            }
+        }
+        let values = Rc::new(by_station);
         if self.grids.len() >= 32 {
             self.grids.clear();
         }
@@ -217,15 +238,17 @@ impl<'a> Replay<'a> {
                 replayed
                     .get(&row.source_sha256)
                     .and_then(|map| map.get(&row.station_id))
-                    .and_then(|&(gr, gc, replayed_val)| {
-                        let val = replayed_val?;
+                    .and_then(|cells| {
                         let claimed = row.liquid_in?;
-                        (gr == row.grid_row
-                            && gc == row.grid_col
-                            && (val - claimed).abs() < 1e-8
-                            && val.is_finite()
-                            && val >= 0.0)
-                            .then_some(val)
+                        cells.iter().find_map(|&(gr, gc, replayed_val)| {
+                            let val = replayed_val?;
+                            (gr == row.grid_row
+                                && gc == row.grid_col
+                                && (val - claimed).abs() < 1e-8
+                                && val.is_finite()
+                                && val >= 0.0)
+                                .then_some(val)
+                        })
                     })
             } else if self.stations.is_empty() {
                 // Capability-only scan: verify source document exists and hash is well-formed.
@@ -496,5 +519,33 @@ mod tests {
 
         let before_cap = with_requested("2025-01-17T17:59:59Z", "2025-01-17T18:05:00Z");
         assert_eq!(before_cap.hourly_series("KORD", &long_req), None);
+    }
+
+    #[test]
+    fn replay_verifies_full_precision_and_legacy_two_decimal_cells_only() {
+        // Full precision (41.9960, -87.9960) maps to (1, 1); legacy 2dp (42.00, -88.00) maps to (0, 0).
+        let coords = BTreeMap::from([("KORD".to_owned(), (41.9960, -87.9960))]);
+        let mut replay = Replay::new(&coords, None);
+
+        let mut exact = receipt(WET, 1.0, "2025-01-17T17:10:00Z");
+        exact["rows"][0]["grid_row"] = json!(1);
+        exact["rows"][0]["grid_col"] = json!(1);
+
+        let legacy_2dp = receipt(WET, 1.0, "2025-01-17T17:15:00Z"); // (0, 0)
+
+        let mut wrong_cell = receipt(WET, 1.0, "2025-01-17T17:20:00Z");
+        wrong_cell["rows"][0]["grid_row"] = json!(0);
+        wrong_cell["rows"][0]["grid_col"] = json!(1);
+
+        let wrong_val = receipt(WET, 0.5, "2025-01-17T17:25:00Z"); // (0, 0) with tampered amount
+
+        for rec in [exact, legacy_2dp, wrong_cell, wrong_val] {
+            replay.add_receipt(&rec.to_string()).unwrap();
+        }
+        let amounts: Vec<_> = replay.evidence.rows["KORD"]
+            .iter()
+            .map(|r| r.amount)
+            .collect();
+        assert_eq!(amounts, [Some(1.0), Some(1.0), None, None]);
     }
 }
