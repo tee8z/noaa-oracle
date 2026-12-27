@@ -312,7 +312,7 @@ impl Evidence {
             if row.end <= cursor || row.end > requirement.end {
                 return None;
             }
-            if row.end == requirement.end && row.requested < requirement.collected_after {
+            if row.end == requirement.end && row.requested < requirement.hourly_collected_after() {
                 return None;
             }
             let amount = row.amount?;
@@ -463,5 +463,38 @@ mod tests {
             .map(|r| r.amount)
             .collect();
         assert_eq!(amounts, [Some(0.0), None, None, None, None]);
+    }
+
+    #[test]
+    fn long_signing_delay_caps_mrms_freshness_at_two_hours() {
+        let coords = BTreeMap::from([("KORD".to_owned(), (42.0, -88.0))]);
+        let start = datetime!(2025-01-17 15:00 UTC);
+        let end = start + Duration::HOUR;
+        let long_req = coverage::Requirement {
+            start,
+            end,
+            stations: vec!["KORD".into()],
+            collected_after: end + Duration::hours(6),
+            groups: vec!["precipitation"],
+            metrics: vec!["precip_amt".into()],
+            decisive: vec![],
+        };
+        let with_requested = |requested_at: &str, received_at: &str| {
+            let mut value = receipt(WET, 1.0, received_at);
+            value["requested_at"] = json!(requested_at);
+            value["completed_at"] = json!("2025-01-17T18:30:00Z");
+            let mut replay = Replay::new(&coords, Some((start, end)));
+            replay.add_receipt(&value.to_string()).unwrap();
+            replay.evidence
+        };
+
+        let at_cap = with_requested("2025-01-17T18:00:00Z", "2025-01-17T18:05:00Z");
+        assert_eq!(
+            at_cap.hourly_series("KORD", &long_req),
+            Some(vec![(start, end, 1.0)])
+        );
+
+        let before_cap = with_requested("2025-01-17T17:59:59Z", "2025-01-17T18:05:00Z");
+        assert_eq!(before_cap.hourly_series("KORD", &long_req), None);
     }
 }

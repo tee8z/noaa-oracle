@@ -5,7 +5,7 @@ use super::{Error, sql_string_list};
 use duckdb::Connection;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Clone)]
 pub(super) struct Requirement {
@@ -48,6 +48,19 @@ struct Batch {
 }
 
 impl Requirement {
+    /// Maximum post-window freshness requirement for hourly observation sources
+    /// (METAR, SHEF, MRMS). A longer signing delay (such as 6 hours for daily
+    /// RCC-ACIS snowfall) must not force hourly history fetches to reach past
+    /// the default 4-hour collection lookback.
+    pub(super) const HOURLY_FRESHNESS_CAP: Duration = Duration::hours(2);
+
+    /// Freshness cutoff for hourly observation sources (`METAR`, `SHEF`, `MRMS`).
+    /// Daily climate sources (`ACIS`) still require collection after `collected_after`.
+    pub(super) fn hourly_collected_after(&self) -> OffsetDateTime {
+        self.collected_after
+            .min(self.end.saturating_add(Self::HOURLY_FRESHNESS_CAP))
+    }
+
     pub fn scores(&self, metric: &str) -> bool {
         self.metrics.is_empty() || self.metrics.iter().any(|scored| scored == metric)
     }
@@ -99,6 +112,7 @@ impl Requirement {
             BTreeMap::<&str, Vec<(OffsetDateTime, OffsetDateTime, OffsetDateTime)>>::new();
         let mut defects = Vec::new();
         let now = OffsetDateTime::now_utc();
+        let fresh_after = self.hourly_collected_after();
         for json in receipts {
             let receipt: Receipt = serde_json::from_str(json)
                 .map_err(|_| self.unavailable("a collection receipt is malformed"))?;
@@ -155,8 +169,7 @@ impl Requirement {
                             .entry(station)
                             .or_default()
                             .push((start, end, requested));
-                        if start <= self.end && end >= self.end && requested >= self.collected_after
-                        {
+                        if start <= self.end && end >= self.end && requested >= fresh_after {
                             fresh.insert(station, true);
                         }
                     }
@@ -670,6 +683,53 @@ mod tests {
             requirement()
                 .verify_receipts(&[receipt(vec![good, outside_defect])])
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn hourly_freshness_caps_long_signing_delays_at_two_hours() {
+        let long_delay = Requirement {
+            start: datetime!(2026-01-16 06:00 UTC),
+            end: datetime!(2026-01-17 06:00 UTC),
+            collected_after: datetime!(2026-01-17 12:00 UTC),
+            ..requirement()
+        };
+        assert_eq!(
+            long_delay.hourly_collected_after(),
+            datetime!(2026-01-17 08:00 UTC)
+        );
+        assert_eq!(
+            requirement().hourly_collected_after(),
+            datetime!(2026-01-17 06:15 UTC)
+        );
+
+        let cover = batch(
+            "2026-01-16T06:00:00Z",
+            "2026-01-17T06:00:00Z",
+            "2026-01-17T06:05:00Z",
+        );
+        // 4-hour lookback batch requested at 08:00:00Z (exact cap boundary) settles.
+        let at_cap = batch(
+            "2026-01-17T04:00:00Z",
+            "2026-01-17T07:59:59Z",
+            "2026-01-17T08:00:00Z",
+        );
+        assert!(
+            long_delay
+                .verify_receipts(&[receipt(vec![cover.clone(), at_cap])])
+                .is_ok()
+        );
+
+        // One second before the 2-hour cap still fails freshness.
+        let before_cap = batch(
+            "2026-01-17T04:00:00Z",
+            "2026-01-17T07:59:58Z",
+            "2026-01-17T07:59:59Z",
+        );
+        assert!(
+            long_delay
+                .verify_receipts(&[receipt(vec![cover, before_cap])])
+                .is_err()
         );
     }
 }

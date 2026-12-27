@@ -13,7 +13,7 @@ The source reader and lifecycle gate perform separate checks.
 | Forecast provenance and native intervals | Hold settlement when the baseline cannot be verified. |
 | Observation quality and archive readability | Hold settlement when reports with problems affecting the event's metrics are rejected or unverified, or when the archive is unreadable. |
 | Station collection coverage | Hold settlement when successful collection intervals leave a gap. |
-| Collection after the signing deadline | Hold settlement until a fresh successful request covers the event end. |
+| Collection after the signing deadline | Hold settlement until a fresh successful request covers the event end. For hourly sources (METAR, SHEF, MRMS), freshness is capped at 2 hours after the observation window end so longer signing delays (such as 6 hours for daily RCC-ACIS snowfall) stay within the default 4-hour collection lookback; daily ACIS snowfall still requires collection after the signing deadline. |
 | Observation reporting cadence | Hold settlement when usable reports leave a gap exceeding 90 minutes in a window shorter than 12 hours. A longer window tolerates gaps, its end included, of up to a sixth of it (4 hours of a day) while those over 90 minutes cover no more than a quarter of it (6 hours of a day). For an event scored against lines, a pair whose surviving reports already put its maximum above the upper cut, or its minimum below the lower cut, settles through any outage. |
 | Enabled station and metric pairs | Hold settlement when a baseline or observation is missing, duplicated, or nonfinite. |
 
@@ -85,7 +85,7 @@ The settlement gate must assess the announced interval again after its signing d
 
 1. Publish forecasts with native interval provenance and observation history with collection manifests.
 2. Verify that station manifests cover each intended event window without gaps.
-3. Verify that the collection lookback exceeds the signing delay plus collection scheduling and request latency.
+3. Verify that the collection lookback exceeds the hourly freshness window (the signing delay capped at 2 hours) plus collection scheduling and request latency.
 4. Run the lifecycle, query, ingestion, and database checks before deployment.
 5. Inspect the first unsigned events through their signing deadlines.
 6. Confirm that blocked events show a reason in both the API and interface.

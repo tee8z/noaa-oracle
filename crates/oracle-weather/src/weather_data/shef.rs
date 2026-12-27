@@ -308,7 +308,7 @@ impl Evidence {
             if row.end <= cursor || row.end > requirement.end {
                 return None;
             }
-            if row.end == requirement.end && row.requested < requirement.collected_after {
+            if row.end == requirement.end && row.requested < requirement.hourly_collected_after() {
                 return None;
             }
             if self
@@ -1023,5 +1023,37 @@ mod tests {
             recent_ev.recent_stations(&requested, now),
             vec!["KGOOD".to_string(), "KEDGE".to_string(), "KNOW".to_string()]
         );
+    }
+
+    #[test]
+    fn long_signing_delay_caps_shef_freshness_at_two_hours() {
+        let t5 = datetime!(2026-09-27 05:00 UTC);
+        let t6 = datetime!(2026-09-27 06:00 UTC);
+        let t8 = datetime!(2026-09-27 08:00 UTC);
+        let long_req = coverage::Requirement {
+            start: t5,
+            end: t6,
+            collected_after: datetime!(2026-09-27 12:00 UTC),
+            ..requirement()
+        };
+        let row = |requested| Measurement {
+            start: t5,
+            end: t6,
+            issued: t6,
+            received: requested,
+            requested,
+            amount: Some(0.25),
+        };
+        let at_cap = Evidence {
+            rows: [("KNYC".to_string(), vec![row(t8)])].into(),
+            ..Default::default()
+        };
+        assert_eq!(at_cap.total("KNYC", &long_req), Some(Some(0.25)));
+
+        let before_cap = Evidence {
+            rows: [("KNYC".to_string(), vec![row(t8 - Duration::SECOND)])].into(),
+            ..Default::default()
+        };
+        assert_eq!(before_cap.total("KNYC", &long_req), Some(None));
     }
 }

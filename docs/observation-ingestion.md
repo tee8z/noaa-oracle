@@ -17,7 +17,7 @@ Observation collection and publication run before the independent forecast task.
 | One METAR request per second | Use a separate AWC limiter. Forecast requests do not consume its tokens. |
 | 60 seconds per physical request | Record a transport failure. Retry the interval in the next collection run. |
 
-History requests do not use automatic retry middleware. Each physical request passes through the rate limiter. The four-hour default accommodates a two-hour signing grace, hourly collection, and normal collection latency. Longer signing grace requires a larger lookback.
+History requests do not use automatic retry middleware. Each physical request passes through the rate limiter. The four-hour default accommodates up to a two-hour hourly freshness window (which settlement caps at two hours after window end for METAR, SHEF, and MRMS even when a daily metric such as snowfall uses a longer signing delay), hourly collection, and normal collection latency.
 
 The AWC limiter permits one request immediately, then at most one per second. This stays below the documented 100 requests per minute.
 The collector also spaces requests by at least 750 ms, including tests and alternate fetchers. The production limiter applies the stricter one-second spacing.
