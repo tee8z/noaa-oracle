@@ -775,16 +775,17 @@ pub fn base_score(
         .sum()
 }
 
-/// Exact adjusted Showdown rank for a nine-pick entry with at most three
-/// void picks. A surviving Captain contributes two units of possible points.
-/// 2520 is divisible by every possible surviving weight (6 through 10),
-/// so equal fractions tie and close fractions retain their ordering.
+/// Exact adjusted Showdown rank for a nine-pick entry with at most six
+/// void picks (one failed station across 3..=6 metrics). A surviving Captain
+/// contributes two units of possible points. 2520 is divisible by every
+/// possible surviving weight (3 through 10), so equal fractions tie and
+/// close fractions retain their ordering.
 pub fn adjusted_showdown_rank(
     earned_tenths: u64,
     surviving_picks: usize,
     captain_survived: bool,
 ) -> Option<u64> {
-    if !(6..=9).contains(&surviving_picks) {
+    if !(3..=9).contains(&surviving_picks) {
         return None;
     }
     let weight = surviving_picks as u64 + u64::from(captain_survived);
@@ -889,7 +890,10 @@ mod tests {
         assert_eq!(ordinary_void, captain_void);
         assert!(adjusted_showdown_rank(601, 8, false) > ordinary_void);
         assert_eq!(adjusted_showdown_rank(0, 6, false), Some(0));
-        assert_eq!(adjusted_showdown_rank(0, 5, true), None);
+        assert_eq!(adjusted_showdown_rank(900, 5, true), Some(378_000));
+        assert_eq!(adjusted_showdown_rank(450, 3, false), Some(378_000));
+        assert_eq!(adjusted_showdown_rank(451, 3, false), None);
+        assert_eq!(adjusted_showdown_rank(0, 2, true), None);
         assert_eq!(adjusted_showdown_rank(901, 6, false), None);
     }
 

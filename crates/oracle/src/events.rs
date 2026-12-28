@@ -109,7 +109,9 @@ pub struct CreateEvent {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventRejection {
-    #[error("adjusted Showdown requires five stations, three metrics, and nine picks per entry")]
+    #[error(
+        "adjusted Showdown requires five stations, three to six metrics, and nine picks per entry"
+    )]
     AdjustedFormat,
     #[error("event id {0} is not a UUIDv7")]
     NotUuidV7(Uuid),
@@ -456,11 +458,9 @@ impl NewEvent {
             return Err(EventRejection::LinesFromEventNeedsLines);
         }
         if scoring_rules == ScoringRules::ShowdownAdjusted
-            && (
-                event.locations.len(),
-                metrics.len(),
-                event.number_of_values_per_entry,
-            ) != (5, 3, 9)
+            && (event.locations.len() != 5
+                || !(3..=6).contains(&metrics.len())
+                || event.number_of_values_per_entry != 9)
         {
             return Err(EventRejection::AdjustedFormat);
         }

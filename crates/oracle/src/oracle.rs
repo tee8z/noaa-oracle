@@ -1479,7 +1479,7 @@ impl Oracle {
                     let rank = scoring::adjusted_showdown_rank(base_score, surviving, captain);
                     if signing_due && rank.is_none() {
                         return Err(Error::Source(SourceError::SettlementBlocked(
-                            "fewer than six verified picks or invalid score".into(),
+                            "fewer than three verified picks or invalid score".into(),
                         )));
                     }
                     rank.unwrap_or(0)
