@@ -11,12 +11,13 @@ if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
 workspace = tomllib.loads(Path("Cargo.toml").read_text())
 versions = {"workspace": workspace["workspace"]["package"]["version"]}
 packages = ("daemon", "noaa-oracle-core", "oracle", "oracle-weather", "oracle-web")
-locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-for name in packages:
-    matches = [package for package in locked if package["name"] == name]
-    if len(matches) != 1:
-        raise SystemExit(f"Expected one lockfile entry for {name}")
-    versions[f"Cargo.lock:{name}"] = matches[0]["version"]
+for lockfile in ("Cargo.lock", "fuzz/Cargo.lock"):
+    locked = tomllib.loads(Path(lockfile).read_text())["package"]
+    for name in packages:
+        matches = [package for package in locked if package["name"] == name]
+        if len(matches) != 1:
+            raise SystemExit(f"Expected one {lockfile} entry for {name}")
+        versions[f"{lockfile}:{name}"] = matches[0]["version"]
 for member in workspace["workspace"]["members"]:
     manifest = tomllib.loads(Path(member, "Cargo.toml").read_text())
     if manifest["package"]["version"] != {"workspace": True}:

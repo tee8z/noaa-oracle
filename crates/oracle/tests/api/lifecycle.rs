@@ -70,13 +70,14 @@ fn settlement_forecast_values(rows: Vec<Forecast>) -> Vec<oracle::weather_data::
             ),
             ("rain_amt", row.rain_amt),
             ("snow_amt", row.snow_amt),
+            ("precip_amt", row.precip_amt),
             ("humidity", row.humidity_max.map(|value| value as f64)),
         ] {
             values
                 .entry((row.station_id.clone(), metric))
                 .and_modify(|existing| {
                     *existing = existing.zip(value).map(|(a, b)| match metric {
-                        "rain_amt" | "snow_amt" => a + b,
+                        "rain_amt" | "snow_amt" | "precip_amt" => a + b,
                         "temp_low" => a.min(b),
                         _ => a.max(b),
                     });
@@ -1796,6 +1797,138 @@ async fn adjusted_showdown_attests_the_winner_by_surviving_points() {
         }
         json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": picks})
     });
+    let (status, body) = app
+        .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    app.clock.set(event.signing_date);
+    app.run_etl().await;
+    let signed = fetch(&app, event.id).await;
+    assert_eq!(signed.status, EventStatus::Signed);
+    assert_eq!(signed.entries[0].base_score, Some(378000));
+    assert_eq!(signed.entries[1].base_score, Some(340200));
+    assert_attests(&app, &signed, &[0]);
+}
+
+/// Adjusted Showdown accepts 3..=6 metrics (including precipitation metrics) and settles
+/// through a single station outage even when an entry loses 4 picks on that station.
+#[tokio::test]
+async fn adjusted_showdown_with_precipitation_metrics_settles_through_one_station_outage() {
+    use oracle::scoring::ScoringRules;
+    let locations = ["KORD", "KSAW", "KJXN", "KARB", "KMTO"];
+    let metrics = [
+        "temp_high",
+        "temp_low",
+        "wind_speed",
+        "precip_amt",
+        "rain_amt",
+    ];
+    let mut weather = MockWeatherAccess::new();
+    set_forecasts(&mut weather, |request, stations| {
+        let values = stations
+            .iter()
+            .map(|s| (s.as_str(), 70, 50, 10))
+            .collect::<Vec<_>>();
+        let mut rows = forecasts_in_window(request, &values);
+        for row in &mut rows {
+            row.precip_amt = Some(0.20);
+            row.rain_amt = Some(0.20);
+        }
+        Ok(rows)
+    });
+    set_observations(&mut weather, |_, stations| {
+        Ok(stations
+            .iter()
+            .filter(|s| s.as_str() != "KORD")
+            .map(|s| {
+                let mut obs = observation(s, 70.0, 50.0, 10);
+                obs.precip_amt = Some(0.40);
+                obs.rain_amt = Some(0.40);
+                obs
+            })
+            .collect())
+    });
+    let app = spawn_app(Arc::new(weather)).await;
+    let now = app.clock.now();
+    let fits = metrics
+        .iter()
+        .map(|m| fitted_line(now, "", m, -1.5, 1.5))
+        .collect();
+    app.state
+        .database
+        .replace_line_fits("noaa_weather", 24, fits)
+        .await
+        .unwrap();
+
+    // 2 metrics and 7 metrics are rejected for adjusted Showdown.
+    let too_few = oracle::CreateEvent {
+        locations: locations.map(String::from).to_vec(),
+        scoring_fields: Some(vec!["temp_high".into(), "temp_low".into()]),
+        total_allowed_entries: 2,
+        number_of_values_per_entry: 9,
+        scoring_rules: Some(ScoringRules::ShowdownAdjusted),
+        ..event_at(now)
+    };
+    let (status, _) = app.create_event(&too_few).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut base = event_at(now);
+    let tomorrow_06z = (now + time::Duration::days(1))
+        .replace_hour(6)
+        .unwrap()
+        .replace_minute(0)
+        .unwrap()
+        .replace_second(0)
+        .unwrap()
+        .replace_nanosecond(0)
+        .unwrap();
+    base.start_observation_date = tomorrow_06z;
+    base.end_observation_date = tomorrow_06z + time::Duration::days(1);
+    base.signing_date = base.end_observation_date + time::Duration::hours(2);
+    let create = oracle::CreateEvent {
+        locations: locations.map(String::from).to_vec(),
+        scoring_fields: Some(metrics.map(String::from).to_vec()),
+        total_allowed_entries: 2,
+        number_of_values_per_entry: 9,
+        scoring_rules: Some(ScoringRules::ShowdownAdjusted),
+        ..base
+    };
+    let (status, body) = app.create_event(&create).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let event: Event = serde_json::from_slice(&body).unwrap();
+
+    // Entry 0 puts 4 picks on KORD (including captain), leaving 5 surviving picks.
+    let mut e0_picks = vec![
+        pick("KORD", "temp_high", "Par"),
+        pick("KORD", "temp_low", "Par"),
+        pick("KORD", "wind_speed", "Par"),
+        pick("KORD", "precip_amt", "Par"),
+        pick("KSAW", "temp_high", "Par"),
+        pick("KSAW", "temp_low", "Par"),
+        pick("KSAW", "wind_speed", "Par"),
+        pick("KSAW", "precip_amt", "Par"),
+        pick("KSAW", "rain_amt", "Par"),
+    ];
+    e0_picks[0]["captain"] = json!(true);
+
+    // Entry 1 has all 9 picks on surviving stations, with one miss on KJXN/temp_high.
+    let mut e1_picks = vec![
+        pick("KSAW", "temp_high", "Par"),
+        pick("KSAW", "temp_low", "Par"),
+        pick("KSAW", "wind_speed", "Par"),
+        pick("KSAW", "precip_amt", "Par"),
+        pick("KSAW", "rain_amt", "Par"),
+        pick("KJXN", "temp_high", "Over"),
+        pick("KJXN", "temp_low", "Par"),
+        pick("KJXN", "wind_speed", "Par"),
+        pick("KJXN", "precip_amt", "Par"),
+    ];
+    e1_picks[0]["captain"] = json!(true);
+
+    let entries = [
+        json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": e0_picks}),
+        json!({"id": Uuid::now_v7(), "event_id": event.id, "picks": e1_picks}),
+    ];
     let (status, body) = app
         .submit_entries(event.id, json!({"event_id": event.id, "entries": entries}))
         .await;
