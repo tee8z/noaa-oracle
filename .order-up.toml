@@ -239,7 +239,8 @@ trigger = ["scheduled"]
 only_tiers = ["scheduled"]
 cwd = "."
 argv = ["nix", "develop", ".#fuzz", "--no-update-lock-file", "--command", "bash", "scripts/fuzz/fuzz.sh", "campaign", "--time", "7200"]
-hours = 3
+# Nine sequential targets at two hours each, plus one hour for build and overhead.
+hours = 19
 jobs_per_shard = 4
 mem_per_shard_gb = 6
 notes = "Scheduled time-boxed libFuzzer campaign across all noaa-oracle targets."
